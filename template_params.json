@@ -1,0 +1,14 @@
+{
+  "input_dir": "/home/mguima/DISK/COPPE/MAPA_TOOLS/obn-template",
+  "output_dir": "/home/mguima/DISK/COPPE/MAPA_TOOLS/obn-template",
+  "canvas_color": "#c8c8c8",
+  "nodes_color": "#0000ff",
+  "nodes_size": 3,
+  "nodes_opacity": 1.0,
+  "obstacles_color": "#ff0000",
+  "obstacles_size": 4,
+  "obstacles_opacity": 1.0,
+  "view_statusbar": true,
+  "view_nodes_layer": false,
+  "view_obstacles_layer": false
+}
