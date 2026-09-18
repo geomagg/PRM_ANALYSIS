@@ -1,0 +1,4 @@
+x y name
+300500.00 500250.00 platform_A
+301100.00 500650.00 anchor_1
+300900.00 500050.00 pipeline_crossing
