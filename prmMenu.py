@@ -8,7 +8,8 @@ from PyQt5.QtWidgets import (QMainWindow, QAction, QActionGroup, QMenu,
                              QFileDialog, QFrame, QMessageBox, QColorDialog,
                              QDialog, QTextEdit, QPushButton, QListWidget,
                              QListWidgetItem, QAbstractItemView, QFormLayout,
-                             QDoubleSpinBox, QSlider, QDialogButtonBox)
+                             QDoubleSpinBox, QSlider, QDialogButtonBox,
+                             QComboBox)
 from PyQt5.QtGui import QIcon, QColor, QPixmap, QPainter, QPen, QFontMetrics
 from PyQt5.QtCore import (Qt, QUrl, QUrlQuery, QVariant, QSize, QPoint,
                           QRectF, QEvent, QTimer)
@@ -21,6 +22,7 @@ from qgis.core import (QgsProject, QgsVectorLayer, QgsDistanceArea,
 
 from map_tool import ConnectTool, infoTool
 from map_panels import MovablePanel, DraggableLegend, clamp_to_parent
+import snapshots
 import icons  # noqa: F401 -- registers the ":/icons/..." Qt resources
 
 # ---------------------------------------------------------------------------
@@ -60,6 +62,17 @@ PROJECT_FILENAME = "prm_project.json"
 # Default project CRS (File > Set Project CRS...): used for the map canvas
 # and assumed for the X/Y columns of .txt files.
 DEFAULT_CRS = "EPSG:31983"
+
+# Marker shapes offered in Layer Preferences: (QGIS name, label).
+MARKER_SHAPES = (
+    ('circle', 'Circulo'), ('square', 'Quadrado'), ('diamond', 'Losango'),
+    ('triangle', 'Triangulo'), ('equilateral_triangle', 'Triangulo equilatero'),
+    ('pentagon', 'Pentagono'), ('hexagon', 'Hexagono'), ('star', 'Estrela'),
+    ('cross_fill', 'Cruz cheia'), ('cross', 'Cruz (+)'), ('cross2', 'Xis (x)'),
+    ('arrow', 'Seta'),
+)
+# shapes drawn only with a stroke (no fill) -- their stroke takes the color
+LINE_ONLY_SHAPES = ('cross', 'cross2', 'line')
 
 # One entry per point layer, in drawing order (first one is drawn on top).
 #   title  -- name shown in menus/messages
@@ -132,8 +145,8 @@ devolve os dois aos cantos.</p>
 <p><b>LAYER ORDER</b> (caixa sobre o mapa) -- arraste pelo titulo para
 mover, pelo canto inferior direito para esticar. Checkbox liga/desliga a
 camada; arraste as linhas para mudar a ordem (a de cima e desenhada por
-cima). Duplo clique ou botao direito &gt; <b>Layer Preferences</b>: cor,
-tamanho e opacidade (com previa ao vivo). Botao direito tambem tem
+cima). Duplo clique ou botao direito &gt; <b>Layer Preferences</b>:
+simbolo, cor, tamanho e opacidade (com previa ao vivo). Botao direito tambem tem
 <b>Zoom na camada</b>, <b>Remover camada</b> e <b>Descarregar Todas</b>.</p>
 <p><b>Legenda</b> -- mostra simbolo, nome e numero de pontos das camadas
 visiveis, na ordem do Layer Order. Arraste para mover; duplo clique volta ao
@@ -142,7 +155,11 @@ canto; o x fecha (reabrir em View &gt; Legend).</p>
 (cor, tamanho e opacidade de cada camada).</p>
 <p>Barra de ferramentas: <b>Pan</b>, <b>Zoom In</b>, <b>Full Zoom</b>,
 <b>Zoom Out</b>, <b>Info</b> (clique num ponto para ver seus atributos) e
-<b>Connect</b> (clique em dois pontos para medir distancia/azimute).</p>
+<b>Connect</b> (clique em dois pontos para medir distancia/azimute),
+<b>Snapshot</b> (Ctrl+7: salva o mapa como esta na tela, com Layer Order e
+legenda, em PNG na pasta <code>SNAPSHOTS</code> da Work Directory) e
+<b>Snapshots</b> (Ctrl+8: ver, reordenar, comparar 2 ou mais -- alternar ou
+grade --, renomear e apagar os snapshots; tambem em Load layers).</p>
 """
 
 
@@ -165,7 +182,7 @@ class MainWindow(QMainWindow):
         # per-layer state, keyed like LAYER_DEFS
         self.layers = {}       # key -> loaded QgsVectorLayer
         self.styles = {key: dict(color=QColor(d['color']), size=d['size'],
-                                 opacity=d['opacity'])
+                                 opacity=d['opacity'], shape=d['shape'])
                        for key, d in LAYER_DEFS.items()}
         self.viewActions = {}  # key -> checkable "View <layer>" QAction
 
@@ -301,7 +318,7 @@ class MainWindow(QMainWindow):
 
         # Load layers -- same layout as nodesqc: one submenu per source
         # format, one entry per LAYER_DEFS layer that accepts it.
-        layerMenu = menubar.addMenu('Load layers')
+        layerMenu = self.layerMenu = menubar.addMenu('Load layers')
         for fmt, label, tip in (('gpkg', 'New gpkg layers',
                                  'GeoPackage/shapefile/OGR'),
                                 ('txt', 'New ascii layers', 'ascii .txt')):
@@ -357,7 +374,7 @@ class MainWindow(QMainWindow):
         for key, d in LAYER_DEFS.items():
             self._addMenuAction(stylesMenu, '%s...' % d['title'],
                                 lambda _=False, k=key: self.editLayerStyle(k),
-                                tip='Color, size and opacity of %s' % d['title'])
+                                tip='Symbol, color, size and opacity of %s' % d['title'])
 
         # Help
         helpMenu = menubar.addMenu('&Help')
@@ -396,6 +413,26 @@ class MainWindow(QMainWindow):
             "distance.png", 'Connect', "Ctrl+6",
             'Click two points to measure distance/azimuth',
             tool=self.tool_connect)
+
+        # Snapshot shortcuts (same as nodesqc): save the map as shown to
+        # <Work Directory>/SNAPSHOTS, and browse/compare/rename/delete them
+        self.toolbar.addSeparator()
+        self.actionSnapshot = self._addToolAction(
+            "camera.png", 'Snapshot', "Ctrl+7",
+            'Save a PNG snapshot of the map (with LAYER ORDER/legend) to '
+            'the SNAPSHOTS subdirectory of the Work Directory',
+            slot=lambda: snapshots.take_snapshot(self))
+        self.actionSnapshots = self._addToolAction(
+            "rolo.png", 'Snapshots', "Ctrl+8",
+            'Browse, compare, rename and delete the PNG snapshots saved in '
+            'SNAPSHOTS',
+            slot=lambda: snapshots.view_snapshots(self))
+        self.layerMenu.addSeparator()
+        self._addMenuAction(self.layerMenu,
+            'Snapshots (Ver / Comparar / Renomear / Apagar)...',
+            lambda _=False: snapshots.view_snapshots(self),
+            tip='Browse, compare, rename and delete the map snapshots (.png) '
+                'saved in the SNAPSHOTS subdirectory')
 
         # start in Pan mode
         self.actionPan.trigger()
@@ -464,6 +501,7 @@ class MainWindow(QMainWindow):
         old = self.layers.pop(key, None)
         if old is not None:
             self.project.removeMapLayer(old.id())
+        layer.setCustomProperty('prm_file', path)   # used to name snapshots
         self.project.addMapLayer(layer, False)
         self.layers[key] = layer
         self._applyStyle(key)
@@ -568,10 +606,7 @@ class MainWindow(QMainWindow):
         if layer is None:
             return
         st = self.styles[key]
-        symbol = QgsMarkerSymbol.createSimple({
-            'color': st['color'].name(), 'size': str(st['size']),
-            'name': LAYER_DEFS[key]['shape']})
-        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        layer.setRenderer(QgsSingleSymbolRenderer(self._markerSymbol(key)))
         layer.setOpacity(st['opacity'])
         layer.triggerRepaint()
 
@@ -624,6 +659,20 @@ class MainWindow(QMainWindow):
         self.refreshCanvas()
         self._saveParams()
 
+    def snapshot_base_name(self):
+        """ (file base name, label) for a new snapshot, from the topmost
+        layer actually drawn: the name of the file it came from (falls
+        back to the next drawn layer with a file), and its title. """
+        keys = self._visibleKeys()
+        if not keys:
+            return None, None
+        for key in keys:
+            path = self.layers[key].customProperty('prm_file', '')
+            if path:
+                return os.path.splitext(os.path.basename(path))[0], \
+                    LAYER_DEFS[keys[0]]['title']
+        return None, LAYER_DEFS[keys[0]]['title']
+
     def zoomToLayer(self, key):
         layer = self.layers.get(key)
         if layer is None:
@@ -637,13 +686,22 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # LAYER ORDER panel
     # ------------------------------------------------------------------
+    @staticmethod
+    def _shapeSymbol(shape, color, size):
+        props = {'name': shape, 'color': color, 'size': str(size)}
+        if shape in LINE_ONLY_SHAPES:
+            props.update({'outline_color': color, 'outline_width': '0.5'})
+        return QgsMarkerSymbol.createSimple(props)
+
+    def _markerSymbol(self, key):
+        st = self.styles[key]
+        return self._shapeSymbol(st['shape'], st['color'].name(), st['size'])
+
     def _symbolPixmap(self, key, size=16):
         """Preview of the layer's current marker (with its opacity)."""
         st = self.styles[key]
-        symbol = QgsMarkerSymbol.createSimple({
-            'color': st['color'].name(), 'size': str(st['size']),
-            'name': LAYER_DEFS[key]['shape']})
-        src = QgsSymbolLayerUtils.symbolPreviewPixmap(symbol, QSize(size, size))
+        src = QgsSymbolLayerUtils.symbolPreviewPixmap(self._markerSymbol(key),
+                                                      QSize(size, size))
         pm = QPixmap(src.size())
         pm.fill(Qt.transparent)
         p = QPainter(pm)
@@ -666,7 +724,7 @@ class MainWindow(QMainWindow):
                                        "%s  (%d)" % (title, layer.featureCount()))
                 item.setData(Qt.UserRole, key)
                 item.setToolTip("%s -- %s\nDuplo clique / botao direito: "
-                                "cor, tamanho, opacidade"
+                                "simbolo, cor, tamanho, opacidade"
                                 % (title, layer.source().split('?')[0]))
                 item.setFlags((item.flags() | Qt.ItemIsUserCheckable
                                | Qt.ItemIsDragEnabled) & ~Qt.ItemIsDropEnabled)
@@ -720,7 +778,7 @@ class MainWindow(QMainWindow):
         key = item.data(Qt.UserRole) if item is not None else None
         menu = QMenu(self)
         if key:
-            menu.addAction('Layer Preferences (cor, tamanho, opacidade)...'
+            menu.addAction('Layer Preferences (simbolo, cor, tamanho, opacidade)...'
                            ).triggered.connect(lambda _=False: self.editLayerStyle(key))
             menu.addAction('Zoom na camada').triggered.connect(
                 lambda _=False: self.zoomToLayer(key))
@@ -933,8 +991,8 @@ class MainWindow(QMainWindow):
             self._saveParams()
 
     def editLayerStyle(self, key):
-        """ Layer Preferences for one layer: color, marker size and
-        opacity in a single dialog. Changes are previewed live on the map
+        """ Layer Preferences for one layer: symbol, color, marker size
+        and opacity in a single dialog. Changes are previewed live on the map
         and legend; Cancel puts the previous style back. """
         if key not in self.styles:
             return
@@ -956,9 +1014,25 @@ class MainWindow(QMainWindow):
             if c.isValid():
                 st['color'] = c
                 paint_btn()
+                fill_shapes()      # icons follow the new color
                 preview()
         paint_btn()
         color_btn.clicked.connect(pick_color)
+
+        shape_box = QComboBox()
+        shape_box.setIconSize(QSize(16, 16))
+
+        def fill_shapes():
+            shape_box.blockSignals(True)
+            shape_box.clear()
+            for name, label in MARKER_SHAPES:
+                icon = QgsSymbolLayerUtils.symbolPreviewIcon(
+                    self._shapeSymbol(name, st['color'].name(), 3), QSize(16, 16))
+                shape_box.addItem(icon, label, name)
+            shape_box.setCurrentIndex(max(0, shape_box.findData(st['shape'])))
+            shape_box.blockSignals(False)
+        fill_shapes()
+        form.addRow("Simbolo:", shape_box)
         form.addRow("Cor:", color_btn)
 
         size = QDoubleSpinBox()
@@ -980,6 +1054,7 @@ class MainWindow(QMainWindow):
         form.addRow("Opacidade:", opac_row)
 
         def preview(*_):
+            st['shape'] = shape_box.currentData() or st['shape']
             st['size'] = size.value()
             st['opacity'] = opac.value() / 100.0
             opac_lbl.setText("%d%%" % opac.value())
@@ -987,6 +1062,7 @@ class MainWindow(QMainWindow):
             self._updateLayerOrderPanel()
             self._updateLegend()
         size.valueChanged.connect(preview)
+        shape_box.currentIndexChanged.connect(preview)
         opac.valueChanged.connect(preview)
         opac_lbl.setText("%d%%" % opac.value())
 
@@ -1058,6 +1134,7 @@ class MainWindow(QMainWindow):
             params[key + '_color'] = st['color'].name()
             params[key + '_size'] = st['size']
             params[key + '_opacity'] = st['opacity']
+            params[key + '_shape'] = st['shape']
             params['view_%s_layer' % key] = bool(act and act.isChecked())
         return params
 
@@ -1103,6 +1180,9 @@ class MainWindow(QMainWindow):
             st['color'] = _color(key + '_color', st['color'])
             st['size'] = _number(key + '_size', st['size'])
             st['opacity'] = _number(key + '_opacity', st['opacity'])
+            shape = params.get(key + '_shape')
+            if shape in dict(MARKER_SHAPES):
+                st['shape'] = shape
 
     def _syncUIFromState(self):
         """ Push the in-memory state onto the widgets (statusbar, canvas
@@ -1264,8 +1344,9 @@ class MainWindow(QMainWindow):
                       % (layer.featureCount(), layer.crs().authid(),
                          "visible" if p['view_%s_layer' % key] else "hidden")
                       if layer else "not loaded")
-            rows.append("<b>%s</b>: %s, size %.1f, opacity %.2f -- %s"
-                        % (d['title'], p[key + '_color'], p[key + '_size'],
+            rows.append("<b>%s</b>: %s %s, size %.1f, opacity %.2f -- %s"
+                        % (d['title'], dict(MARKER_SHAPES)[p[key + '_shape']],
+                           p[key + '_color'], p[key + '_size'],
                            p[key + '_opacity'], loaded))
         lines.append("<br>".join(rows) + "</p>")
         lines.append("<p>Layer order (topo primeiro): %s</p>" % " &gt; ".join(

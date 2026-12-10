@@ -2,6 +2,7 @@
     <qresource prefix="/icons">
         <file>open.png</file>
         <file>backgroundcolor.png</file>
+        <file>camera.png</file>
         <file>connect.png</file>
         <file>distance.png</file>
         <file>fullzoom.png</file>
@@ -10,6 +11,7 @@
         <file>pan.png</file>
         <file>polygon.png</file>
         <file>quit.png</file>
+        <file>rolo.png</file>
         <file>sae.png</file>
         <file>sail.png</file>
         <file>shot.png</file>

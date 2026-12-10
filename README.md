@@ -12,6 +12,7 @@ e das ferramentas de navegacao, com duas camadas de pontos: **Nodes** e
 | `prm` | Script de entrada (`#!/usr/bin/python3`) -- inicializa o QGIS e chama `Map.py` |
 | `Map.py` | Cria a `QgsApplication`, instancia `MainWindow` e roda o loop do Qt |
 | `prmMenu.py` | Janela principal -- canvas do mapa, menus, toolbar, carregamento das camadas Nodes/Obstacles |
+| `snapshots.py` | Snapshots do mapa (PNG em `SNAPSHOTS/`) e o visualizador: ver, reordenar, comparar, renomear, apagar |
 | `map_panels.py` | Caixas flutuantes sobre o mapa (Layer Order e Legenda): mover, esticar, fechar |
 | `map_tool.py` | Ferramentas de mapa reutilizaveis: `ConnectTool` (distancia/azimute), `infoTool` (identificar feicao), `RectSelectTool`/`CircleSelectTool`/`PointPickTool`/`MoveSelectionTool` (prontas para quando o projeto precisar de selecao/edicao de pontos -- nao usadas no template ainda) |
 | `icons.py` / `icons.qrc` | Recursos Qt compilados (icones do menu/toolbar) -- `icons.qrc` e a fonte, `icons.py` e o resultado de `pyrcc5 icons.qrc -o icons.py` |
@@ -65,7 +66,8 @@ losangos laranja (cores/tamanhos ajustaveis em **Preferences**).
   pelo titulo para mover e pelo canto inferior direito para esticar. O
   checkbox liga/desliga a camada; arrastar as linhas muda a ordem de
   desenho (a de cima fica por cima). Duplo clique ou botao direito >
-  **Layer Preferences**: cor, tamanho e opacidade, com previa ao vivo
+  **Layer Preferences**: simbolo (circulo, quadrado, losango, triangulo,
+  estrela, cruz, xis...), cor, tamanho e opacidade, com previa ao vivo
   (Cancel desfaz). Botao direito tambem tem **Zoom na camada**, **Remover
   camada** (tira do mapa, nao apaga o arquivo) e **Descarregar Todas**.
 - **Legenda** -- caixa sobre o mapa (canto superior direito) com simbolo,
@@ -76,6 +78,21 @@ losangos laranja (cores/tamanhos ajustaveis em **Preferences**).
 - Ordem, posicoes, tamanho e visibilidade das caixas sao salvos junto com
   as demais configuracoes (e no projeto, se houver um aberto).
 - O codigo dos paineis fica em `map_panels.py`.
+
+## Snapshots (mesmo esquema do nodesqc)
+
+Dois botoes no fim da barra de ferramentas:
+
+- **Snapshot** (camera, Ctrl+7) -- salva o mapa exatamente como esta na
+  tela (com LAYER ORDER e legenda) em PNG na pasta `SNAPSHOTS` da Work
+  Directory. O nome vem do arquivo da camada visivel no topo (ex.:
+  `coord.png`, `coord_2.png`...).
+- **Snapshots** (rolo, Ctrl+8; tambem em **Load layers > Snapshots (Ver /
+  Comparar / Renomear / Apagar)...**) -- lista com previa; arraste para
+  reordenar; selecione 2 ou mais para **Comparar** (alternar com
+  espaco/setas/1-9, ou **Grade** com G); **Renomear** (ou duplo clique);
+  **Apagar** (ou tecla Delete); abrir no visualizador do sistema ou abrir a
+  pasta.
 
 ## Persistencia
 
