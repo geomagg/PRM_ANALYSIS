@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import (QMainWindow, QAction, QActionGroup, QMenu,
                              QDialog, QTextEdit, QPushButton, QListWidget,
                              QListWidgetItem, QAbstractItemView, QFormLayout,
                              QDoubleSpinBox, QSlider, QDialogButtonBox,
-                             QComboBox)
+                             QComboBox, QCheckBox, QInputDialog, QLineEdit)
 from PyQt5.QtGui import QIcon, QColor, QPixmap, QPainter, QPen, QFontMetrics
 from PyQt5.QtCore import (Qt, QUrl, QUrlQuery, QVariant, QSize, QPoint,
                           QRectF, QEvent, QTimer)
@@ -18,7 +18,9 @@ from qgis.gui import (QgsMapCanvas, QgsMapToolZoom, QgsMapToolPan,
 from qgis.core import (QgsProject, QgsVectorLayer, QgsDistanceArea,
                        QgsMarkerSymbol, QgsSingleSymbolRenderer,
                        QgsCoordinateReferenceSystem, QgsField, QgsFeature,
-                       QgsGeometry, QgsPointXY, QgsSymbolLayerUtils)
+                       QgsGeometry, QgsPointXY, QgsSymbolLayerUtils,
+                       QgsLineSymbol, QgsFillSymbol, QgsProviderRegistry,
+                       QgsMapLayerType, QgsWkbTypes)
 
 from map_tool import ConnectTool, infoTool
 from map_panels import MovablePanel, DraggableLegend, clamp_to_parent
@@ -79,13 +81,23 @@ MARKER_SHAPES = (
 # shapes drawn only with a stroke (no fill) -- their stroke takes the color
 LINE_ONLY_SHAPES = ('cross', 'cross2', 'line')
 
+# Load layers > Input GPKG layers...: any number of vector layers (points,
+# lines or polygons) from GeoPackage or any other OGR format. Each table
+# loaded becomes its own layer, named by the user (a nickname -- the file
+# name is suggested). Default colors cycle through this list.
+GPKG_COLORS = ('#e0a000', '#8e24aa', '#00897b', '#d81b60', '#3949ab',
+               '#6d4c41', '#7cb342', '#f4511e')
+GPKG_FILTER = ("GeoPackage (*.gpkg);;"
+               "Vector files (*.gpkg *.shp *.geojson *.json *.kml *.gml *.sqlite);;"
+               "All files (*)")
+
 # One entry per point layer, in drawing order (first one is drawn on top).
 #   title  -- name shown in menus/messages
 #   icon   -- Qt resource used in the Load layers menu
 #   shape  -- QgsSimpleMarkerSymbolLayer shape name
 #   color/size/opacity -- default styling (overridable in Preferences)
-#   formats -- where it can be loaded from: 'gpkg' (Load layers > New gpkg
-#              layers, any OGR format) and/or 'txt' (> New ascii layers)
+#   formats -- where it can be loaded from: 'txt' (Load layers > New ascii
+#              layers); GPKG goes through Input GPKG layers (any layer)
 #   group  -- a separator is put between groups in the Load layers menus
 #   txt_columns -- optional: fixed column layout of a header-less ascii
 #              file, as (name, type) pairs in file order -- first two
@@ -97,10 +109,10 @@ LINE_ONLY_SHAPES = ('cross', 'cross2', 'line')
 LAYER_DEFS = {
     'nodes': dict(title='Nodes', icon=':/icons/nodes.png', shape='circle',
                   color='#0000ff', size=3, opacity=1.0,
-                  formats=('gpkg', 'txt'), group='base'),
+                  formats=('txt',), group='base'),
     'obstacles': dict(title='Obstacles', icon=':/icons/polygon.png',
                       shape='triangle', color='#ff0000', size=4, opacity=1.0,
-                      formats=('gpkg', 'txt'), group='base'),
+                      formats=('txt',), group='base'),
     # coord.txt: x y z ANO DIA(juliano) HORA MIN SEG -- no header
     'prm_receivers': dict(title='PRM receivers', icon=':/icons/nodes.png',
                           shape='square', color='#00a000', size=3,
@@ -122,10 +134,15 @@ HELP_HTML = """
 <p>Este e um template minimo, derivado do app OBN Design, com o mapa e as
 camadas de pontos <b>Nodes</b>, <b>Obstacles (obstrucoes)</b>, <b>PRM
 receivers</b> e <b>OBN receivers</b>.</p>
-<p><b>Load layers > New gpkg layers</b> (GeoPackage, shapefile ou
-qualquer formato que o OGR leia) ou <b>Load layers > New ascii layers</b>
-(arquivo .txt delimitado por espacos/tabs, com uma linha de cabecalho) --
-carrega cada camada. <b>PRM receivers</b> e <b>OBN receivers</b> ficam em
+<p><b>Load layers > Input GPKG layers...</b> -- carrega quantas camadas
+quiser (GeoPackage, shapefile ou qualquer formato que o OGR leia; pontos,
+linhas ou poligonos; varios arquivos de uma vez). Para cada camada o
+programa pede um <b>nome (apelido)</b>, sugerindo o nome do arquivo; a
+camada entra no topo do Layer Order e pode ser renomeada depois (botao
+direito &gt; Renomear camada). Nome e estilo ficam lembrados para a
+proxima vez que o mesmo arquivo for carregado.</p>
+<p><b>Load layers > New ascii layers</b> (arquivo .txt delimitado por
+espacos/tabs) -- carrega Nodes, Obstacles, PRM e OBN receivers. <b>PRM receivers</b> e <b>OBN receivers</b> ficam em
 New ascii layers. Formato esperado do .txt:</p>
 <ul>
 <li><b>nodes.txt</b>, <b>OBN receivers</b>: colunas <code>x y s l</code>
@@ -190,6 +207,14 @@ class MainWindow(QMainWindow):
                                  opacity=d['opacity'], shape=d['shape'])
                        for key, d in LAYER_DEFS.items()}
         self.viewActions = {}  # key -> checkable "View <layer>" QAction
+
+        # layers added with Input GPKG layers: key 'gpkg_<n>' -> dict(title
+        # (the nickname), geom 'point'/'line'/'polygon', source, file,
+        # visible). gpkgStyles remembers nickname + style per source, so
+        # loading the same file/table again restores them (persisted).
+        self.dynDefs = {}
+        self.gpkgStyles = {}
+        self._gpkgCounter = 0
 
         # on-canvas LAYER ORDER panel and legend (same idea as nodesqc):
         # layerOrder is top-first; panelGeom keeps where the user dragged/
@@ -335,12 +360,15 @@ class MainWindow(QMainWindow):
         exitAct.triggered.connect(self.close)
         fileMenu.addAction(exitAct)
 
-        # Load layers -- same layout as nodesqc: one submenu per source
-        # format, one entry per LAYER_DEFS layer that accepts it.
+        # Load layers: Input GPKG layers (any number, each with a nickname)
+        # and New ascii layers (one entry per LAYER_DEFS layer).
         layerMenu = self.layerMenu = menubar.addMenu('Load layers')
-        for fmt, label, tip in (('gpkg', 'New gpkg layers',
-                                 'GeoPackage/shapefile/OGR'),
-                                ('txt', 'New ascii layers', 'ascii .txt')):
+        gpkgAct = QAction(QIcon(':/icons/open.png'), 'Input GPKG layers...', self)
+        gpkgAct.setStatusTip('Load one or more GeoPackage (or other OGR) layers; '
+                             'each one gets a name you choose')
+        gpkgAct.triggered.connect(self.inputGpkgLayers)
+        layerMenu.addAction(gpkgAct)
+        for fmt, label, tip in (('txt', 'New ascii layers', 'ascii .txt'),):
             menu = layerMenu.addMenu(label)
             group = None
             for key, d in LAYER_DEFS.items():
@@ -525,7 +553,7 @@ class MainWindow(QMainWindow):
         self.layers[key] = layer
         self._applyStyle(key)
 
-        self.viewActions[key].setChecked(True)
+        self._setVisible(key, True)
         self.refreshCanvas(zoom=True)
         self.statusbar.showMessage('%s loaded: %s (%d features)'
                                    % (title, os.path.basename(path),
@@ -625,14 +653,14 @@ class MainWindow(QMainWindow):
         if layer is None:
             return
         st = self.styles[key]
-        layer.setRenderer(QgsSingleSymbolRenderer(self._markerSymbol(key)))
+        layer.setRenderer(QgsSingleSymbolRenderer(self._layerSymbol(key)))
         layer.setOpacity(st['opacity'])
         layer.triggerRepaint()
 
     def _visibleKeys(self):
         """Loaded + checked layers, in layer order (top first)."""
         return [k for k in self.layerOrder
-                if k in self.layers and self.viewActions[k].isChecked()]
+                if k in self.layers and self._isVisible(k)]
 
     def refreshCanvas(self, zoom=False):
         """Show the loaded layers whose View checkbox is checked, in
@@ -648,12 +676,137 @@ class MainWindow(QMainWindow):
         layer = self.layers.pop(key, None)
         if layer is not None:
             self.project.removeMapLayer(layer.id())
-        self.viewActions[key].setChecked(False)
+        self._setVisible(key, False)
+        if key in self.dynDefs:          # GPKG layers exist only while loaded
+            del self.dynDefs[key]
+            self.styles.pop(key, None)
+            if key in self.layerOrder:
+                self.layerOrder.remove(key)
+
+    # ------------------------------------------------------------------
+    # Input GPKG layers
+    # ------------------------------------------------------------------
+    def inputGpkgLayers(self):
+        """ Load layers > Input GPKG layers...: pick one or more files
+        (GeoPackage or any OGR format); every vector table in them is
+        loaded as its own layer, ON TOP of the layer order, after asking
+        a name for it (the file name -- plus the table name when the file
+        has several -- is suggested). Cancel on a name skips that table.
+        Layers already loaded stay; this can be used as often as needed. """
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, 'Input GPKG layers', self.input_dir, GPKG_FILTER,
+            options=QFileDialog.DontUseNativeDialog)
+        loaded, problems = [], []
+        for path in paths:
+            fname = os.path.basename(path)
+            stem = os.path.splitext(fname)[0]
+            subs = [d for d in QgsProviderRegistry.instance().querySublayers(path)
+                    if d.type() == QgsMapLayerType.VectorLayer
+                    and d.wkbType() not in (QgsWkbTypes.NoGeometry,)]
+            if not subs:
+                problems.append("%s: nenhuma camada vetorial com geometria" % fname)
+                continue
+            for d in subs:
+                layer = QgsVectorLayer(d.uri(), d.name() or stem, 'ogr')
+                if not layer.isValid() or layer.geometryType() not in (
+                        QgsWkbTypes.PointGeometry, QgsWkbTypes.LineGeometry,
+                        QgsWkbTypes.PolygonGeometry):
+                    problems.append("%s / %s: nao carregada" % (fname, d.name()))
+                    continue
+                remembered = self.gpkgStyles.get(d.uri(), {})
+                default = remembered.get('name') or (
+                    stem if len(subs) == 1 else "%s_%s" % (stem, d.name()))
+                kind = {QgsWkbTypes.PointGeometry: 'pontos',
+                        QgsWkbTypes.LineGeometry: 'linhas',
+                        QgsWkbTypes.PolygonGeometry: 'poligonos'}[layer.geometryType()]
+                name, ok = QInputDialog.getText(
+                    self, 'Input GPKG layers -- nome da camada',
+                    "Arquivo: %s\nTabela: %s  (%s, %d feicoes)\n\n"
+                    "Nome (apelido) da camada no mapa:"
+                    % (fname, d.name(), kind, layer.featureCount()),
+                    QLineEdit.Normal, default)
+                if not ok:
+                    continue
+                key = self._addGpkgLayer(layer, name.strip() or default, path, d.uri())
+                loaded.append(self._title(key))
+        if loaded:
+            self.refreshCanvas(zoom=True)
+            self._saveParams()
+            self.statusbar.showMessage('GPKG layers loaded: %s'
+                                       % ', '.join(loaded), 8000)
+        if problems:
+            QMessageBox.warning(self, 'Input GPKG layers', '\n'.join(problems))
+
+    def _uniqueTitle(self, name, skip_key=None):
+        taken = {self._title(k) for k in self.layers if k != skip_key}
+        title, n = name, 2
+        while title in taken:
+            title = "%s (%d)" % (name, n)
+            n += 1
+        return title
+
+    def _addGpkgLayer(self, layer, name, path, uri):
+        self._gpkgCounter += 1
+        key = 'gpkg_%d' % self._gpkgCounter
+        kind = {QgsWkbTypes.PointGeometry: 'point',
+                QgsWkbTypes.LineGeometry: 'line'}.get(layer.geometryType(), 'polygon')
+        title = self._uniqueTitle(name)
+        self.dynDefs[key] = dict(title=title, geom=kind, source=uri, file=path,
+                                 visible=True)
+        color = GPKG_COLORS[(self._gpkgCounter - 1) % len(GPKG_COLORS)]
+        st = dict(color=QColor(color), size=2.0, opacity=1.0, shape='circle',
+                  width=0.6, fill=False)
+        saved = self.gpkgStyles.get(uri, {})
+        if QColor(saved.get('color') or '').isValid():
+            st['color'] = QColor(saved['color'])
+        for k in ('size', 'opacity', 'width'):
+            if isinstance(saved.get(k), (int, float)):
+                st[k] = saved[k]
+        if saved.get('shape') in dict(MARKER_SHAPES):
+            st['shape'] = saved['shape']
+        st['fill'] = bool(saved.get('fill', st['fill']))
+        self.styles[key] = st
+        layer.setName(title)
+        layer.setCustomProperty('prm_file', path)
+        self.project.addMapLayer(layer, False)
+        self.layers[key] = layer
+        self.layerOrder.insert(0, key)
+        self._applyStyle(key)
+        self._rememberGpkg(key)
+        return key
+
+    def _rememberGpkg(self, key):
+        """Store nickname + style of a GPKG layer by its source."""
+        d = self.dynDefs.get(key)
+        if d is None:
+            return
+        st = self.styles[key]
+        self.gpkgStyles[d['source']] = dict(
+            name=d['title'], color=st['color'].name(), size=st['size'],
+            opacity=st['opacity'], shape=st['shape'], width=st['width'],
+            fill=st['fill'])
+
+    def renameLayer(self, key):
+        """Layer Order > Renomear camada: change a GPKG layer's nickname."""
+        d = self.dynDefs.get(key)
+        if d is None:
+            return
+        name, ok = QInputDialog.getText(
+            self, 'Renomear camada',
+            "Arquivo: %s\n\nNovo nome da camada:" % os.path.basename(d['file']),
+            QLineEdit.Normal, d['title'])
+        if not ok or not name.strip():
+            return
+        d['title'] = self._uniqueTitle(name.strip(), skip_key=key)
+        self.layers[key].setName(d['title'])
+        self._rememberGpkg(key)
+        self.refreshCanvas()
+        self._saveParams()
 
     def removeLayer(self, key):
         """Layer Order > Remover camada: take the layer off the map (the
         file on disk is not touched)."""
-        title = LAYER_DEFS[key]['title']
+        title = self._title(key)
         if QMessageBox.question(self, 'Remover camada',
                 "Remover a camada '%s' do mapa?\n\n"
                 "O arquivo original no disco nao sera apagado." % title,
@@ -689,8 +842,8 @@ class MainWindow(QMainWindow):
             path = self.layers[key].customProperty('prm_file', '')
             if path:
                 return os.path.splitext(os.path.basename(path))[0], \
-                    LAYER_DEFS[keys[0]]['title']
-        return None, LAYER_DEFS[keys[0]]['title']
+                    self._title(keys[0])
+        return None, self._title(keys[0])
 
     def zoomToLayer(self, key):
         layer = self.layers.get(key)
@@ -712,14 +865,52 @@ class MainWindow(QMainWindow):
             props.update({'outline_color': color, 'outline_width': '0.5'})
         return QgsMarkerSymbol.createSimple(props)
 
-    def _markerSymbol(self, key):
+    def _layerSymbol(self, key):
+        """Symbol for layer `key` from its style: a marker for points, a
+        line for lines, outline (+ optional translucent fill) for polygons."""
         st = self.styles[key]
-        return self._shapeSymbol(st['shape'], st['color'].name(), st['size'])
+        color = st['color'].name()
+        kind = self._geomKind(key)
+        if kind == 'line':
+            return QgsLineSymbol.createSimple({'color': color,
+                                               'width': str(st.get('width', 0.5))})
+        if kind == 'polygon':
+            fill = QColor(st['color'])
+            fill.setAlpha(90)
+            return QgsFillSymbol.createSimple({
+                'color': '%d,%d,%d,%d' % fill.getRgb(),
+                'style': 'solid' if st.get('fill') else 'no',
+                'outline_color': color,
+                'outline_width': str(st.get('width', 0.5))})
+        return self._shapeSymbol(st['shape'], color, st['size'])
+
+    # -- per-layer lookups that work for fixed (LAYER_DEFS) and GPKG layers
+    def _def(self, key):
+        return LAYER_DEFS.get(key) or self.dynDefs[key]
+
+    def _title(self, key):
+        return self._def(key)['title']
+
+    def _geomKind(self, key):
+        return self._def(key).get('geom', 'point')
+
+    def _isVisible(self, key):
+        act = self.viewActions.get(key)
+        if act is not None:
+            return act.isChecked()
+        return bool(self.dynDefs.get(key, {}).get('visible'))
+
+    def _setVisible(self, key, visible):
+        act = self.viewActions.get(key)
+        if act is not None:
+            act.setChecked(bool(visible))
+        elif key in self.dynDefs:
+            self.dynDefs[key]['visible'] = bool(visible)
 
     def _symbolPixmap(self, key, size=16):
         """Preview of the layer's current marker (with its opacity)."""
         st = self.styles[key]
-        src = QgsSymbolLayerUtils.symbolPreviewPixmap(self._markerSymbol(key),
+        src = QgsSymbolLayerUtils.symbolPreviewPixmap(self._layerSymbol(key),
                                                       QSize(size, size))
         pm = QPixmap(src.size())
         pm.fill(Qt.transparent)
@@ -738,16 +929,17 @@ class MainWindow(QMainWindow):
                 layer = self.layers.get(key)
                 if layer is None:
                     continue
-                title = LAYER_DEFS[key]['title']
+                title = self._title(key)
                 item = QListWidgetItem(QIcon(self._symbolPixmap(key)),
                                        "%s  (%d)" % (title, layer.featureCount()))
                 item.setData(Qt.UserRole, key)
                 item.setToolTip("%s -- %s\nDuplo clique / botao direito: "
-                                "simbolo, cor, tamanho, opacidade"
-                                % (title, layer.source().split('?')[0]))
+                                "estilo, renomear, remover"
+                                % (title, layer.customProperty('prm_file', '')
+                                   or layer.source().split('?')[0]))
                 item.setFlags((item.flags() | Qt.ItemIsUserCheckable
                                | Qt.ItemIsDragEnabled) & ~Qt.ItemIsDropEnabled)
-                item.setCheckState(Qt.Checked if self.viewActions[key].isChecked()
+                item.setCheckState(Qt.Checked if self._isVisible(key)
                                    else Qt.Unchecked)
                 lst.addItem(item)
         finally:
@@ -778,9 +970,9 @@ class MainWindow(QMainWindow):
 
     def _onLayerOrderItemChanged(self, item):
         key = item.data(Qt.UserRole)
-        if key not in self.viewActions:
+        if key not in self.layers:
             return
-        self.viewActions[key].setChecked(item.checkState() == Qt.Checked)
+        self._setVisible(key, item.checkState() == Qt.Checked)
         # rebuilding the list from inside its own signal is unsafe -- defer
         QTimer.singleShot(0, self.refreshCanvas)
         self._saveParams()
@@ -800,6 +992,9 @@ class MainWindow(QMainWindow):
         if key:
             menu.addAction('Layer Preferences (simbolo, cor, tamanho, opacidade)...'
                            ).triggered.connect(lambda _=False: self.editLayerStyle(key))
+            if key in self.dynDefs:
+                menu.addAction('Renomear camada...').triggered.connect(
+                    lambda _=False: self.renameLayer(key))
             menu.addAction('Zoom na camada').triggered.connect(
                 lambda _=False: self.zoomToLayer(key))
             menu.addSeparator()
@@ -836,7 +1031,7 @@ class MainWindow(QMainWindow):
         fm, tfm = QFontMetrics(font), QFontMetrics(title_font)
         icon, pad, gap = 16, 8, 6
         row_h = max(icon, fm.height()) + 4
-        rows = ["%s  (%d)" % (LAYER_DEFS[k]['title'], self.layers[k].featureCount())
+        rows = ["%s  (%d)" % (self._title(k), self.layers[k].featureCount())
                 for k in keys]
         title = "LEGENDA"
         w = max([tfm.width(title) + 24] +
@@ -1027,8 +1222,9 @@ class MainWindow(QMainWindow):
         original = dict(st)
 
         dlg = QDialog(self)
-        dlg.setWindowTitle("Layer Preferences -- %s" % LAYER_DEFS[key]['title'])
+        dlg.setWindowTitle("Layer Preferences -- %s" % self._title(key))
         form = QFormLayout(dlg)
+        kind = self._geomKind(key)
 
         color_btn = QPushButton()
         color_btn.setMinimumWidth(80)
@@ -1059,7 +1255,8 @@ class MainWindow(QMainWindow):
             shape_box.setCurrentIndex(max(0, shape_box.findData(st['shape'])))
             shape_box.blockSignals(False)
         fill_shapes()
-        form.addRow("Simbolo:", shape_box)
+        if kind == 'point':
+            form.addRow("Simbolo:", shape_box)
         form.addRow("Cor:", color_btn)
 
         size = QDoubleSpinBox()
@@ -1068,7 +1265,20 @@ class MainWindow(QMainWindow):
         size.setDecimals(1)
         size.setSuffix(" mm")
         size.setValue(float(st['size']))
-        form.addRow("Tamanho:", size)
+        width = QDoubleSpinBox()
+        width.setRange(0.1, 10.0)
+        width.setSingleStep(0.1)
+        width.setDecimals(1)
+        width.setSuffix(" mm")
+        width.setValue(float(st.get('width', 0.5)))
+        fill_chk = QCheckBox("Preenchido (cor translucida)")
+        fill_chk.setChecked(bool(st.get('fill')))
+        if kind == 'point':
+            form.addRow("Tamanho:", size)
+        else:
+            form.addRow("Largura da linha:", width)
+        if kind == 'polygon':
+            form.addRow("Preenchimento:", fill_chk)
 
         opac_row = QHBoxLayout()
         opac = QSlider(Qt.Horizontal)
@@ -1083,6 +1293,9 @@ class MainWindow(QMainWindow):
         def preview(*_):
             st['shape'] = shape_box.currentData() or st['shape']
             st['size'] = size.value()
+            if kind != 'point':
+                st['width'] = width.value()
+                st['fill'] = fill_chk.isChecked()
             st['opacity'] = opac.value() / 100.0
             opac_lbl.setText("%d%%" % opac.value())
             self._applyStyle(key)
@@ -1090,6 +1303,8 @@ class MainWindow(QMainWindow):
             self._updateLegend()
         size.valueChanged.connect(preview)
         shape_box.currentIndexChanged.connect(preview)
+        width.valueChanged.connect(preview)
+        fill_chk.toggled.connect(preview)
         opac.valueChanged.connect(preview)
         opac_lbl.setText("%d%%" % opac.value())
 
@@ -1100,6 +1315,7 @@ class MainWindow(QMainWindow):
 
         if dlg.exec_() != QDialog.Accepted:
             st.update(original)
+        self._rememberGpkg(key)
         self._applyStyle(key)
         self._updateLayerOrderPanel()
         self._updateLegend()
@@ -1155,8 +1371,10 @@ class MainWindow(QMainWindow):
             'layer_order_visible': self.layerOrderVisible,
             'legend_visible': self.legendVisible,
             'panel_geometry': dict(self.panelGeom),
+            'gpkg_styles': dict(self.gpkgStyles),
         }
-        for key, st in self.styles.items():
+        for key in LAYER_DEFS:
+            st = self.styles[key]
             act = self.viewActions.get(key)
             params[key + '_color'] = st['color'].name()
             params[key + '_size'] = st['size']
@@ -1203,7 +1421,11 @@ class MainWindow(QMainWindow):
             self.panelGeom = {k: v for k, v in geom.items()
                               if isinstance(v, list) and len(v) == 2
                               and all(isinstance(n, (int, float)) for n in v)}
-        for key, st in self.styles.items():
+        gs = params.get('gpkg_styles')
+        if isinstance(gs, dict):
+            self.gpkgStyles = {k: v for k, v in gs.items() if isinstance(v, dict)}
+        for key in LAYER_DEFS:
+            st = self.styles[key]
             st['color'] = _color(key + '_color', st['color'])
             st['size'] = _number(key + '_size', st['size'])
             st['opacity'] = _number(key + '_opacity', st['opacity'])
@@ -1375,9 +1597,16 @@ class MainWindow(QMainWindow):
                         % (d['title'], dict(MARKER_SHAPES)[p[key + '_shape']],
                            p[key + '_color'], p[key + '_size'],
                            p[key + '_opacity'], loaded))
+        for key, d in self.dynDefs.items():
+            st, layer = self.styles[key], self.layers[key]
+            rows.append("<b>%s</b> (GPKG, %s): %s, %s -- %d features, %s, %s"
+                        % (d['title'], d['geom'], os.path.basename(d['file']),
+                           st['color'].name(), layer.featureCount(),
+                           layer.crs().authid(),
+                           "visible" if d['visible'] else "hidden"))
         lines.append("<br>".join(rows) + "</p>")
         lines.append("<p>Layer order (topo primeiro): %s</p>" % " &gt; ".join(
-            LAYER_DEFS[k]['title'] for k in self.layerOrder))
+            self._title(k) for k in self.layerOrder))
         self._showHtmlDialog("Project Info", "".join(lines), 600, 400)
 
     def _updateTitle(self):

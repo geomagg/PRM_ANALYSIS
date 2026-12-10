@@ -37,8 +37,16 @@ python3 -c "from qgis.core import QgsApplication; from Map import Map; app = Qgs
 Todas sao camadas de **pontos**, carregaveis pelo menu **Load layers**
 (mesma organizacao do nodesqc):
 
-- **New gpkg layers**: Nodes, Obstacles -- GeoPackage, shapefile ou
-  qualquer formato que o OGR leia.
+- **Input GPKG layers...**: quantas camadas quiser, de GeoPackage,
+  shapefile ou qualquer formato que o OGR leia (pontos, linhas ou
+  poligonos; da para escolher varios arquivos de uma vez, e cada tabela
+  de um .gpkg vira uma camada). Para cada camada o programa **pede um
+  nome (apelido)**, sugerindo o nome do arquivo (e da tabela). A camada
+  entra no topo do Layer Order; carregar de novo nao substitui as
+  anteriores. Botao direito no Layer Order > **Renomear camada...** muda o
+  apelido depois. Nome e estilo ficam lembrados (`gpkg_styles` nas
+  configuracoes/projeto) para a proxima vez que o mesmo arquivo/tabela
+  for carregado.
 - **New ascii layers**: Nodes, Obstacles e, separados, **PRM receivers** e
   **OBN receivers** -- texto delimitado por espacos/tabs, com uma linha de
   cabecalho.
@@ -122,8 +130,8 @@ tambem ficam no File.
 ## Como estender
 
 As camadas sao definidas por dados: cada entrada do dicionario `LAYER_DEFS`
-em `prmMenu.py` ganha automaticamente seus itens em **Load layers > New gpkg
-layers** e/ou **New ascii layers** (campo `formats`), **View** e
+em `prmMenu.py` ganha automaticamente seus itens em **Load layers > New ascii
+layers** (campo `formats`), **View** e
 **Preferences** (cor/tamanho), alem da
 persistencia em `template_params.json`. Para adicionar uma nova camada de
 pontos (por exemplo, "shots"), basta uma linha:
