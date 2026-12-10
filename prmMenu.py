@@ -52,6 +52,11 @@ APP_DIR = os.path.dirname(os.path.realpath(__file__))
 # delete -- the app falls back to the defaults below.
 PARAMS_FILENAME = "template_params.json"
 
+# Project file looked for in the Work Directory: opened automatically at
+# startup (and offered when File > Work Directory switches to a folder that
+# has one). Also the default name in File > Save Project As.
+PROJECT_FILENAME = "prm_project.json"
+
 # Default project CRS (File > Set Project CRS...): used for the map canvas
 # and assumed for the X/Y columns of .txt files.
 DEFAULT_CRS = "EPSG:31983"
@@ -117,7 +122,10 @@ identificador opcional).</li>
 file"), <b>Set Project CRS</b> (CRS do mapa e das coordenadas dos .txt),
 <b>New / Save / Save As / Open Project</b> (guarda as configuracoes -- CRS,
 pasta, cores, View -- num arquivo .json do projeto; as camadas em si sao
-recarregadas pelo menu Load layers) e <b>Show Project Info</b>.</p>
+recarregadas pelo menu Load layers) e <b>Show Project Info</b>. Se a Work
+Directory tiver um <code>prm_project.json</code>, ele e aberto
+automaticamente quando o programa inicia (e oferecido ao trocar de Work
+Directory).</p>
 <p><b>View</b> -- mostra/esconde cada camada carregada, a barra de status, o
 painel <b>Layer Order</b> e a <b>Legend</b>; <b>Reset panel positions</b>
 devolve os dois aos cantos.</p>
@@ -178,6 +186,11 @@ class MainWindow(QMainWindow):
         self._loadParams()
         self.initUI()
         self._syncUIFromState()
+
+        # a prm_project.json in the Work Directory is opened automatically
+        path = self._workDirProjectPath()
+        if path:
+            self._openProject(path, quiet=True)
 
     # ------------------------------------------------------------------
     # UI setup
@@ -870,10 +883,19 @@ class MainWindow(QMainWindow):
         Kept as two keys in the params/project .json for compatibility. """
         d = QFileDialog.getExistingDirectory(self, "Work Directory",
                                              self.output_dir or self.input_dir)
-        if d:
-            self.input_dir = d
-            self.output_dir = d
-            self._saveParams()
+        if not d:
+            return
+        self.input_dir = d
+        self.output_dir = d
+        self._saveParams()
+        path = self._workDirProjectPath()
+        if path and path != self.currentProjectPath and QMessageBox.question(
+                self, "Work Directory",
+                "Esta pasta tem um projeto (%s).\nAbrir esse projeto agora?"
+                % PROJECT_FILENAME,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes) == QMessageBox.Yes:
+            self._openProject(path)
 
     def setProjectCRS(self):
         dlg = QgsProjectionSelectionDialog(self)
@@ -1163,7 +1185,7 @@ class MainWindow(QMainWindow):
     def saveProjectAs(self):
         default_dir = self.output_dir or self.input_dir or APP_DIR
         path, _ = QFileDialog.getSaveFileName(self, "Save Project As",
-            os.path.join(default_dir, "prm_project.json"), "JSON (*.json)",
+            os.path.join(default_dir, PROJECT_FILENAME), "JSON (*.json)",
             options=QFileDialog.DontUseNativeDialog)
         if not path:
             return
@@ -1187,26 +1209,39 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Open Project",
             default_dir, "JSON (*.json)",
             options=QFileDialog.DontUseNativeDialog)
-        if not path:
-            return
+        if path:
+            self._openProject(path)
+
+    def _workDirProjectPath(self):
+        """Path of PROJECT_FILENAME in the Work Directory, if it exists."""
+        path = os.path.join(self.input_dir, PROJECT_FILENAME)
+        return path if os.path.isfile(path) else None
+
+    def _openProject(self, path, quiet=False):
+        """ Apply a project .json and make it the open project (later
+        changes are saved back to it). quiet=True (startup): report in the
+        status bar instead of a dialog. """
         try:
             with open(path, 'r') as f:
                 params = json.load(f)
+            if not isinstance(params, dict):
+                raise ValueError("not a project file")
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, "Open Project",
                                 "Could not read project (%s): %s" % (path, e))
-            return
-        if not isinstance(params, dict):
-            QMessageBox.warning(self, "Open Project",
-                                "Not a project file: %s" % path)
-            return
+            return False
         self._applyParams(params)
         self.currentProjectPath = path
         self._syncUIFromState()
         self._saveParams()
         self._updateTitle()
-        QMessageBox.information(self, "Open Project",
-                                "Project loaded from:\n%s" % path)
+        if quiet:
+            self.statusbar.showMessage("Project opened from Work Directory: %s"
+                                       % path, 8000)
+        else:
+            QMessageBox.information(self, "Open Project",
+                                    "Project loaded from:\n%s" % path)
+        return True
 
     def showProjectInfo(self):
         """ File > Show Project Info: read-only dump of the current

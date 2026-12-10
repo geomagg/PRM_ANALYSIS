@@ -90,7 +90,13 @@ trabalho, CRS, cores/tamanhos, View) num arquivo `.json` de projeto:
 **New Project** (Ctrl+N), **Save Project** (Ctrl+Shift+S), **Save Project
 As...**, **Open Project...** e **Show Project Info...** -- mesmo esquema do
 nodesqc. Enquanto um projeto esta aberto, cada alteracao tambem e gravada
-no `.json` dele. As camadas em si nao vao para o projeto: depois de abrir,
+no `.json` dele. Se a **Work Directory** tiver um `prm_project.json`, ele e aberto
+automaticamente quando o PRM inicia (e, ao trocar de Work Directory para
+uma pasta que tenha um, o app pergunta se deve abri-lo); salve com esse
+nome (sugerido pelo Save Project As) para isso funcionar. As configuracoes
+gerais do app continuam em `template_params.json`, na pasta do programa --
+e e por ele que o PRM sabe qual e a Work Directory ao iniciar.
+As camadas em si nao vao para o projeto: depois de abrir,
 recarregue-as pelo menu **Load layers**. **Work Directory...** e **Set Project
 CRS...** (CRS do mapa e das coordenadas dos `.txt`, padrao EPSG:31983)
 tambem ficam no File.
