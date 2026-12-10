@@ -12,6 +12,7 @@ e das ferramentas de navegacao, com duas camadas de pontos: **Nodes** e
 | `prm` | Script de entrada (`#!/usr/bin/python3`) -- inicializa o QGIS e chama `Map.py` |
 | `Map.py` | Cria a `QgsApplication`, instancia `MainWindow` e roda o loop do Qt |
 | `prmMenu.py` | Janela principal -- canvas do mapa, menus, toolbar, carregamento das camadas Nodes/Obstacles |
+| `map_panels.py` | Caixas flutuantes sobre o mapa (Layer Order e Legenda): mover, esticar, fechar |
 | `map_tool.py` | Ferramentas de mapa reutilizaveis: `ConnectTool` (distancia/azimute), `infoTool` (identificar feicao), `RectSelectTool`/`CircleSelectTool`/`PointPickTool`/`MoveSelectionTool` (prontas para quando o projeto precisar de selecao/edicao de pontos -- nao usadas no template ainda) |
 | `icons.py` / `icons.qrc` | Recursos Qt compilados (icones do menu/toolbar) -- `icons.qrc` e a fonte, `icons.py` e o resultado de `pyrcc5 icons.qrc -o icons.py` |
 | `*.png` | Icones-fonte usados no `icons.qrc` (guardados para o caso de precisar recompilar `icons.py`) |
@@ -31,19 +32,50 @@ python3 -c "from qgis.core import QgsApplication; from Map import Map; app = Qgs
 
 ## Camadas
 
-Ambas sao camadas de **pontos**, carregaveis via **Layers > Shapefiles**
-(qualquer formato que o OGR leia) ou **Layers > txt files** (texto
-delimitado por espacos/tabs, com uma linha de cabecalho):
+Todas sao camadas de **pontos**, carregaveis pelo menu **Load layers**
+(mesma organizacao do nodesqc):
 
-- **nodes.txt**: colunas `x y s l` (X, Y, station, line) -- mesmo formato do
-  app OBN Design original.
+- **New gpkg layers**: Nodes, Obstacles -- GeoPackage, shapefile ou
+  qualquer formato que o OGR leia.
+- **New ascii layers**: Nodes, Obstacles e, separados, **PRM receivers** e
+  **OBN receivers** -- texto delimitado por espacos/tabs, com uma linha de
+  cabecalho.
+
+Formatos dos .txt:
+
+- **nodes.txt**, **OBN receivers**: colunas `x y s l` (X, Y, station,
+  line) -- mesmo formato do app OBN Design original.
+- **PRM receivers** (`coord.txt`, **sem cabecalho**): colunas
+  `x y z ANO DIA HORA MIN SEG`, com DIA = dia juliano. Vira uma camada em
+  memoria com esses campos e mais um `data_hora` calculado
+  (ex.: `2026 118 16 0 0` -> `2026-04-28 16:00:00`), visivel no **Info**.
+  O layout fica em `txt_columns`/`txt_datetime` no `LAYER_DEFS`.
 - **obstacles.txt**: colunas `x y name` (X, Y, e um identificador opcional,
   ex.: nome da plataforma/ancora). Qualquer coluna extra alem de X/Y e
   detectada automaticamente e fica disponivel como atributo (visivel com a
   ferramenta **Info** da toolbar).
 
 Nodes sao desenhados como circulos azuis, Obstacles como triangulos
-vermelhos (cores/tamanhos ajustaveis em **Preferences**).
+vermelhos, PRM receivers como quadrados verdes e OBN receivers como
+losangos laranja (cores/tamanhos ajustaveis em **Preferences**).
+
+## Layer Order e Legenda (mesmo esquema do nodesqc)
+
+- **LAYER ORDER** -- caixa sobre o mapa (canto superior esquerdo). Arraste
+  pelo titulo para mover e pelo canto inferior direito para esticar. O
+  checkbox liga/desliga a camada; arrastar as linhas muda a ordem de
+  desenho (a de cima fica por cima). Duplo clique ou botao direito >
+  **Layer Preferences**: cor, tamanho e opacidade, com previa ao vivo
+  (Cancel desfaz). Botao direito tambem tem **Zoom na camada**, **Remover
+  camada** (tira do mapa, nao apaga o arquivo) e **Descarregar Todas**.
+- **Legenda** -- caixa sobre o mapa (canto superior direito) com simbolo,
+  nome e numero de pontos das camadas visiveis, na ordem do Layer Order.
+  Arraste para mover; duplo clique volta ao canto.
+- O x fecha cada caixa; reabra em **View > Layer Order panel** / **View >
+  Legend**. **View > Reset panel positions** devolve as duas aos cantos.
+- Ordem, posicoes, tamanho e visibilidade das caixas sao salvos junto com
+  as demais configuracoes (e no projeto, se houver um aberto).
+- O codigo dos paineis fica em `map_panels.py`.
 
 ## Persistencia
 
@@ -53,17 +85,29 @@ entrada/saida, cores/tamanhos das camadas e quais camadas ficam marcadas em
 **View** -- para que a janela reabra do jeito que foi deixada. E seguro
 apagar esse arquivo a qualquer momento; o app volta aos padroes.
 
+Pelo menu **File** da para guardar essas mesmas configuracoes (pasta de
+trabalho, CRS, cores/tamanhos, View) num arquivo `.json` de projeto:
+**New Project** (Ctrl+N), **Save Project** (Ctrl+Shift+S), **Save Project
+As...**, **Open Project...** e **Show Project Info...** -- mesmo esquema do
+nodesqc. Enquanto um projeto esta aberto, cada alteracao tambem e gravada
+no `.json` dele. As camadas em si nao vao para o projeto: depois de abrir,
+recarregue-as pelo menu **Load layers**. **Work Directory...** e **Set Project
+CRS...** (CRS do mapa e das coordenadas dos `.txt`, padrao EPSG:31983)
+tambem ficam no File.
+
 ## Como estender
 
 As camadas sao definidas por dados: cada entrada do dicionario `LAYER_DEFS`
-em `prmMenu.py` ganha automaticamente seus itens em **Layers > Shapefiles**,
-**Layers > txt files**, **View** e **Preferences** (cor/tamanho), alem da
+em `prmMenu.py` ganha automaticamente seus itens em **Load layers > New gpkg
+layers** e/ou **New ascii layers** (campo `formats`), **View** e
+**Preferences** (cor/tamanho), alem da
 persistencia em `template_params.json`. Para adicionar uma nova camada de
 pontos (por exemplo, "shots"), basta uma linha:
 
 ```python
-'shots': dict(title='Shots', icon=':/icons/shot.png', shape='square',
-              color='#00aa00', size=2, opacity=1.0),
+'shots': dict(title='Shots', icon=':/icons/shot.png', shape='cross',
+              color='#00aa00', size=2, opacity=1.0,
+              formats=('gpkg', 'txt'), group='shots'),
 ```
 
 A ordem das entradas e a ordem de desenho (a primeira fica por cima).

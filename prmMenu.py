@@ -1,36 +1,47 @@
 import os
 import json
 import math
+import datetime
 
-from PyQt5.QtWidgets import (QMainWindow, QAction, QActionGroup,
-                             QVBoxLayout, QLabel, QGridLayout,
+from PyQt5.QtWidgets import (QMainWindow, QAction, QActionGroup, QMenu,
+                             QVBoxLayout, QHBoxLayout, QLabel, QGridLayout,
                              QFileDialog, QFrame, QMessageBox, QColorDialog,
-                             QInputDialog, QDialog, QTextEdit, QPushButton)
-from PyQt5.QtGui import QIcon, QColor
-from PyQt5.QtCore import Qt, QUrl, QUrlQuery
-from qgis.gui import QgsMapCanvas, QgsMapToolZoom, QgsMapToolPan
+                             QDialog, QTextEdit, QPushButton, QListWidget,
+                             QListWidgetItem, QAbstractItemView, QFormLayout,
+                             QDoubleSpinBox, QSlider, QDialogButtonBox)
+from PyQt5.QtGui import QIcon, QColor, QPixmap, QPainter, QPen, QFontMetrics
+from PyQt5.QtCore import (Qt, QUrl, QUrlQuery, QVariant, QSize, QPoint,
+                          QRectF, QEvent, QTimer)
+from qgis.gui import (QgsMapCanvas, QgsMapToolZoom, QgsMapToolPan,
+                      QgsProjectionSelectionDialog)
 from qgis.core import (QgsProject, QgsVectorLayer, QgsDistanceArea,
-                       QgsMarkerSymbol, QgsSingleSymbolRenderer)
+                       QgsMarkerSymbol, QgsSingleSymbolRenderer,
+                       QgsCoordinateReferenceSystem, QgsField, QgsFeature,
+                       QgsGeometry, QgsPointXY, QgsSymbolLayerUtils)
 
 from map_tool import ConnectTool, infoTool
+from map_panels import MovablePanel, DraggableLegend, clamp_to_parent
 import icons  # noqa: F401 -- registers the ":/icons/..." Qt resources
 
 # ---------------------------------------------------------------------------
 # OBN Design -- Template (Nodes + Obstacles)
 #
 # Trimmed-down starting point for a new project: keeps only the map canvas,
-# its navigation tools (Pan/Zoom/Info/Connect) and two point layers:
-#   - nodes      -- e.g. receivers, stations, sample points
-#   - obstacles  -- e.g. platforms, anchors, exclusion points
-# Both can be loaded from a shapefile (or any OGR format) or from a plain
+# its navigation tools (Pan/Zoom/Info/Connect) and a few point layers:
+#   - nodes          -- e.g. stations, sample points
+#   - obstacles      -- e.g. platforms, anchors, exclusion points
+#   - prm_receivers  -- PRM receivers (ascii only)
+#   - obn_receivers  -- OBN receivers (ascii only)
+# They can be loaded from a GeoPackage (or any OGR format) or from a plain
 # whitespace-delimited .txt file with a header row (see nodes.txt /
 # obstacles.txt for the expected format).
 #
 # Layers are data-driven: every entry in LAYER_DEFS gets its own
-# Layers/View/Preferences menu entries, styling and persisted settings.
+# Load layers/View/Preferences menu entries, styling and persisted settings.
 # To add a new point layer, add one entry there -- nothing else.
 # ---------------------------------------------------------------------------
 
+APP_NAME = "PRM analysis"
 APP_VERSION = "1.0"
 APP_PROJECT = "Template"
 
@@ -41,37 +52,86 @@ APP_DIR = os.path.dirname(os.path.realpath(__file__))
 # delete -- the app falls back to the defaults below.
 PARAMS_FILENAME = "template_params.json"
 
-# CRS assumed for the X/Y columns of .txt files.
-TXT_CRS = "epsg:31983"
+# Default project CRS (File > Set Project CRS...): used for the map canvas
+# and assumed for the X/Y columns of .txt files.
+DEFAULT_CRS = "EPSG:31983"
 
 # One entry per point layer, in drawing order (first one is drawn on top).
 #   title  -- name shown in menus/messages
-#   icon   -- Qt resource used in the Layers menu
+#   icon   -- Qt resource used in the Load layers menu
 #   shape  -- QgsSimpleMarkerSymbolLayer shape name
 #   color/size/opacity -- default styling (overridable in Preferences)
+#   formats -- where it can be loaded from: 'gpkg' (Load layers > New gpkg
+#              layers, any OGR format) and/or 'txt' (> New ascii layers)
+#   group  -- a separator is put between groups in the Load layers menus
+#   txt_columns -- optional: fixed column layout of a header-less ascii
+#              file, as (name, type) pairs in file order -- first two
+#              must be x, y. Without it the .txt must have a header row.
+#   crs_warning -- optional: before loading, remind which project CRS the
+#              coordinates will be read in (OK/Cancel)
+#   txt_datetime -- optional: (year, julian day, hour, min, sec) column
+#              names used to add a computed 'data_hora' attribute.
 LAYER_DEFS = {
     'nodes': dict(title='Nodes', icon=':/icons/nodes.png', shape='circle',
-                  color='#0000ff', size=3, opacity=1.0),
+                  color='#0000ff', size=3, opacity=1.0,
+                  formats=('gpkg', 'txt'), group='base'),
     'obstacles': dict(title='Obstacles', icon=':/icons/polygon.png',
-                      shape='triangle', color='#ff0000', size=4, opacity=1.0),
+                      shape='triangle', color='#ff0000', size=4, opacity=1.0,
+                      formats=('gpkg', 'txt'), group='base'),
+    # coord.txt: x y z ANO DIA(juliano) HORA MIN SEG -- no header
+    'prm_receivers': dict(title='PRM receivers', icon=':/icons/nodes.png',
+                          shape='square', color='#00a000', size=3,
+                          opacity=1.0, formats=('txt',), group='receivers',
+                          crs_warning=True,
+                          txt_columns=(('x', float), ('y', float),
+                                       ('z', float), ('ano', int),
+                                       ('dia_juliano', int), ('hora', int),
+                                       ('min', int), ('seg', float)),
+                          txt_datetime=('ano', 'dia_juliano', 'hora',
+                                        'min', 'seg')),
+    'obn_receivers': dict(title='OBN receivers', icon=':/icons/nodes.png',
+                          shape='diamond', color='#ff8c00', size=3,
+                          opacity=1.0, formats=('txt',), group='receivers'),
 }
 
 HELP_HTML = """
-<h2>OBN Design Template -- Manual rapido</h2>
-<p>Este e um template minimo, derivado do app OBN Design, com apenas o mapa
-e duas camadas de pontos: <b>Nodes</b> e <b>Obstacles (obstrucoes)</b>.</p>
-<p><b>Layers > Shapefiles</b> ou <b>Layers > txt files</b> -- carrega cada
-camada a partir de um shapefile (qualquer formato que o OGR leia) ou de um
-arquivo .txt delimitado por espacos/tabs, com uma linha de cabecalho.
-Formato esperado do .txt:</p>
+<h2>PRM analysis 1.0 -- Manual rapido</h2>
+<p>Este e um template minimo, derivado do app OBN Design, com o mapa e as
+camadas de pontos <b>Nodes</b>, <b>Obstacles (obstrucoes)</b>, <b>PRM
+receivers</b> e <b>OBN receivers</b>.</p>
+<p><b>Load layers > New gpkg layers</b> (GeoPackage, shapefile ou
+qualquer formato que o OGR leia) ou <b>Load layers > New ascii layers</b>
+(arquivo .txt delimitado por espacos/tabs, com uma linha de cabecalho) --
+carrega cada camada. <b>PRM receivers</b> e <b>OBN receivers</b> ficam em
+New ascii layers. Formato esperado do .txt:</p>
 <ul>
-<li><b>nodes.txt</b>: colunas <code>x y s l</code> (X, Y, station, line).</li>
+<li><b>nodes.txt</b>, <b>OBN receivers</b>: colunas <code>x y s l</code>
+(X, Y, station, line).</li>
+<li><b>PRM receivers</b> (coord.txt, sem cabecalho): colunas <code>x y z ANO
+DIA HORA MIN SEG</code> (DIA = dia juliano). O Info mostra tambem a
+<code>data_hora</code> calculada.</li>
 <li><b>obstacles.txt</b>: colunas <code>x y name</code> (X, Y, e um nome/
 identificador opcional).</li>
 </ul>
-<p><b>View</b> -- mostra/esconde cada camada carregada e a barra de status.</p>
-<p><b>Preferences</b> -- pasta de entrada/saida (usada pelos dialogos "Open
-file"), cor de fundo do mapa, e cor/tamanho de cada camada.</p>
+<p><b>File</b> -- <b>Work Directory</b> (pasta inicial dos dialogos "Open
+file"), <b>Set Project CRS</b> (CRS do mapa e das coordenadas dos .txt),
+<b>New / Save / Save As / Open Project</b> (guarda as configuracoes -- CRS,
+pasta, cores, View -- num arquivo .json do projeto; as camadas em si sao
+recarregadas pelo menu Load layers) e <b>Show Project Info</b>.</p>
+<p><b>View</b> -- mostra/esconde cada camada carregada, a barra de status, o
+painel <b>Layer Order</b> e a <b>Legend</b>; <b>Reset panel positions</b>
+devolve os dois aos cantos.</p>
+<p><b>LAYER ORDER</b> (caixa sobre o mapa) -- arraste pelo titulo para
+mover, pelo canto inferior direito para esticar. Checkbox liga/desliga a
+camada; arraste as linhas para mudar a ordem (a de cima e desenhada por
+cima). Duplo clique ou botao direito &gt; <b>Layer Preferences</b>: cor,
+tamanho e opacidade (com previa ao vivo). Botao direito tambem tem
+<b>Zoom na camada</b>, <b>Remover camada</b> e <b>Descarregar Todas</b>.</p>
+<p><b>Legenda</b> -- mostra simbolo, nome e numero de pontos das camadas
+visiveis, na ordem do Layer Order. Arraste para mover; duplo clique volta ao
+canto; o x fecha (reabrir em View &gt; Legend).</p>
+<p><b>Preferences</b> -- cor de fundo do mapa e <b>Layer Preferences</b>
+(cor, tamanho e opacidade de cada camada).</p>
 <p>Barra de ferramentas: <b>Pan</b>, <b>Zoom In</b>, <b>Full Zoom</b>,
 <b>Zoom Out</b>, <b>Info</b> (clique num ponto para ver seus atributos) e
 <b>Connect</b> (clique em dois pontos para medir distancia/azimute).</p>
@@ -81,14 +141,16 @@ file"), cor de fundo do mapa, e cor/tamanho de cada camada.</p>
 class MainWindow(QMainWindow):
     def __init__(self):
         QMainWindow.__init__(self)
-        self.setWindowTitle("OBN Design Template v%s" % APP_VERSION)
-        self.setGeometry(500, 500, 1400, 800)
+        self.setWindowTitle("%s %s" % (APP_NAME, APP_VERSION))
+        # normal (non-maximized) size; Map.py opens the window maximized
+        self.resize(1400, 900)
         self.project = QgsProject.instance()
 
-        # input_dir: default folder shown by the "Open file" dialogs.
-        # output_dir: kept for future use (nothing here writes to it yet).
+        # File > Work Directory sets both: input_dir is where the "Open
+        # file" dialogs start, output_dir is kept for future outputs.
         self.input_dir = APP_DIR
         self.output_dir = APP_DIR
+        self.projectCRS = DEFAULT_CRS
         self.canvasColor = QColor(200, 200, 200)
         self.viewStatusbar = True
 
@@ -99,8 +161,23 @@ class MainWindow(QMainWindow):
                        for key, d in LAYER_DEFS.items()}
         self.viewActions = {}  # key -> checkable "View <layer>" QAction
 
+        # on-canvas LAYER ORDER panel and legend (same idea as nodesqc):
+        # layerOrder is top-first; panelGeom keeps where the user dragged/
+        # stretched them ('legend': [x, y], 'layer_order': [x, y],
+        # 'layer_order_size': [w, h]) -- missing key = default place/size.
+        self.layerOrder = list(LAYER_DEFS)
+        self.legendVisible = True
+        self.layerOrderVisible = True
+        self.panelGeom = {}
+
+        # project file opened/saved with File > Open/Save Project (As)
+        self.currentProjectPath = None
+        # snapshot of the hard-coded defaults, used by File > New Project
+        self._factoryDefaultParams = self._buildParamsDict()
+
         self._loadParams()
         self.initUI()
+        self._syncUIFromState()
 
     # ------------------------------------------------------------------
     # UI setup
@@ -120,6 +197,37 @@ class MainWindow(QMainWindow):
         # layers in parallel -- helps once a layer has many points.
         self.map_canvas.setCachingEnabled(True)
         self.map_canvas.setParallelRenderingEnabled(True)
+        self.map_canvas.installEventFilter(self)   # keep panels inside on resize
+
+        # LAYER ORDER panel (top-left): checkbox = visible, drag rows to
+        # reorder (first row = drawn on top), right-click for style/remove.
+        self.layerOrderList = QListWidget()
+        self.layerOrderList.setDragDropMode(QAbstractItemView.InternalMove)
+        self.layerOrderList.setDefaultDropAction(Qt.MoveAction)
+        self.layerOrderList.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.layerOrderList.setIconSize(QSize(16, 16))
+        self.layerOrderList.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.layerOrderList.itemChanged.connect(self._onLayerOrderItemChanged)
+        self.layerOrderList.model().rowsMoved.connect(self._onLayerOrderRowsMoved)
+        self.layerOrderList.customContextMenuRequested.connect(
+            self._layerOrderContextMenu)
+        self.layerOrderList.itemDoubleClicked.connect(
+            lambda item: self.editLayerStyle(item.data(Qt.UserRole)))
+        self.layerOrderPanel = MovablePanel(
+            self.map_canvas, "LAYER ORDER", self.layerOrderList,
+            on_moved=lambda pos: self._panelMoved('layer_order', pos),
+            on_resized=self._layerOrderResized,
+            on_close=lambda: self.setLayerOrderVisible(False))
+        self.layerOrderPanel.hide()
+
+        # Legend (top-right): symbol + name + point count of every visible
+        # layer, in layer order. Drag to move, double-click = back to corner.
+        self.legend = DraggableLegend(
+            self.map_canvas,
+            on_moved=lambda pos: self._panelMoved('legend', pos),
+            on_reset=self._resetLegendPosition,
+            on_close=lambda: self.setLegendVisible(False))
+        self.legend.hide()
 
         # coordinates / scale in the status bar
         self.lblXY = QLabel()
@@ -136,24 +244,63 @@ class MainWindow(QMainWindow):
         self.statusbar.addPermanentWidget(self.lblScale, 0)
         self.map_canvas.scaleChanged.connect(self.showScale)
 
+        self.lblCRS = QLabel()
+        self.lblCRS.setFrameStyle(QFrame.StyledPanel)
+        self.lblCRS.setMinimumWidth(100)
+        self.lblCRS.setAlignment(Qt.AlignCenter)
+        self.statusbar.addPermanentWidget(self.lblCRS, 0)
+
         menubar = self.menuBar()
 
         # File
         fileMenu = menubar.addMenu('&File')
+        self._addMenuAction(fileMenu, 'Work Directory...', self.setWorkDir,
+            tip='Default folder for the "Open file" dialogs (Layers) and '
+                'for anything the app writes')
+        self._addMenuAction(fileMenu, 'Set Project CRS...', self.setProjectCRS,
+            tip="Choose this project's coordinate reference system (map "
+                "canvas and X/Y of .txt files)")
+        fileMenu.addSeparator()
+        self._addMenuAction(fileMenu, 'New Project', self.newProject,
+            shortcut='Ctrl+N',
+            tip='Unload every layer and reset folder/CRS/Preferences/View '
+                'to their defaults (asks for confirmation first)')
+        self._addMenuAction(fileMenu, 'Save Project', self.saveProject,
+            shortcut='Ctrl+Shift+S',
+            tip='Save the current settings to the open project file -- or, '
+                'if none is open yet, behaves like Save Project As')
+        self._addMenuAction(fileMenu, 'Save Project As...', self.saveProjectAs,
+            tip='Save the current settings to a new (or different) project '
+                '.json file')
+        self._addMenuAction(fileMenu, 'Open Project...', self.openProjectFile,
+            tip='Load settings from a project .json file previously saved '
+                'with Save Project (As)')
+        self._addMenuAction(fileMenu, 'Show Project Info...',
+            self.showProjectInfo,
+            tip='List every current value: project file, CRS, folder, '
+                'loaded layers and their styling')
+        fileMenu.addSeparator()
         exitAct = QAction(QIcon(":/icons/quit.png"), '&Exit', self)
         exitAct.setShortcut('Ctrl+Q')
         exitAct.setStatusTip('Exit application')
         exitAct.triggered.connect(self.close)
         fileMenu.addAction(exitAct)
 
-        # Layers
-        layerMenu = menubar.addMenu('Layers')
-        ogrMenu = layerMenu.addMenu('Shapefiles')
-        txtMenu = layerMenu.addMenu('txt files')
-        for key, d in LAYER_DEFS.items():
-            for menu, fmt, tip in ((ogrMenu, 'ogr', 'shapefile/OGR'),
-                                   (txtMenu, 'txt', '.txt')):
-                act = QAction(QIcon(d['icon']), d['title'], self)
+        # Load layers -- same layout as nodesqc: one submenu per source
+        # format, one entry per LAYER_DEFS layer that accepts it.
+        layerMenu = menubar.addMenu('Load layers')
+        for fmt, label, tip in (('gpkg', 'New gpkg layers',
+                                 'GeoPackage/shapefile/OGR'),
+                                ('txt', 'New ascii layers', 'ascii .txt')):
+            menu = layerMenu.addMenu(label)
+            group = None
+            for key, d in LAYER_DEFS.items():
+                if fmt not in d['formats']:
+                    continue
+                if group is not None and d['group'] != group:
+                    menu.addSeparator()
+                group = d['group']
+                act = QAction(QIcon(d['icon']), d['title'] + '...', self)
                 act.setStatusTip('Read %s file (%s)' % (d['title'], tip))
                 act.triggered.connect(
                     lambda _=False, k=key, f=fmt: self.loadLayer(k, f))
@@ -168,26 +315,36 @@ class MainWindow(QMainWindow):
         self.statusbar.setVisible(self.viewStatusbar)
 
         for key, d in LAYER_DEFS.items():
-            act = QAction('View %s layer' % d['title'].lower(), self,
+            act = QAction('View %s layer' % d['title'], self,
                           checkable=True)
             act.triggered.connect(
                 lambda checked, k=key: self.toggleLayer(k, checked))
             viewMenu.addAction(act)
             self.viewActions[key] = act
 
+        viewMenu.addSeparator()
+        self.actLayerOrder = QAction('Layer Order panel', self, checkable=True)
+        self.actLayerOrder.setStatusTip('Show the LAYER ORDER box over the map')
+        self.actLayerOrder.triggered.connect(self.setLayerOrderVisible)
+        viewMenu.addAction(self.actLayerOrder)
+        self.actLegend = QAction('Legend', self, checkable=True)
+        self.actLegend.setStatusTip('Show the legend box over the map')
+        self.actLegend.triggered.connect(self.setLegendVisible)
+        viewMenu.addAction(self.actLegend)
+        self._addMenuAction(viewMenu, 'Reset panel positions',
+                            self.resetPanels,
+                            tip='Put LAYER ORDER and the legend back in their '
+                                'default corners and size')
+
         # Preferences
         prefMenu = menubar.addMenu('Preferences')
-        self._addMenuAction(prefMenu, 'Input folder...', self.setInputDir)
-        self._addMenuAction(prefMenu, 'Output folder...', self.setOutputDir)
-        prefMenu.addSeparator()
         self._addMenuAction(prefMenu, 'Canvas background color...',
                             self.colorDialog)
-        prefMenu.addSeparator()
+        stylesMenu = prefMenu.addMenu('Layer Preferences')
         for key, d in LAYER_DEFS.items():
-            self._addMenuAction(prefMenu, '%s color...' % d['title'],
-                                lambda _=False, k=key: self.setLayerColor(k))
-            self._addMenuAction(prefMenu, '%s size...' % d['title'],
-                                lambda _=False, k=key: self.setLayerSize(k))
+            self._addMenuAction(stylesMenu, '%s...' % d['title'],
+                                lambda _=False, k=key: self.editLayerStyle(k),
+                                tip='Color, size and opacity of %s' % d['title'])
 
         # Help
         helpMenu = menubar.addMenu('&Help')
@@ -230,8 +387,12 @@ class MainWindow(QMainWindow):
         # start in Pan mode
         self.actionPan.trigger()
 
-    def _addMenuAction(self, menu, text, slot):
+    def _addMenuAction(self, menu, text, slot, shortcut=None, tip=None):
         act = QAction(text, self)
+        if shortcut:
+            act.setShortcut(shortcut)
+        if tip:
+            act.setStatusTip(tip)
         act.triggered.connect(slot)
         menu.addAction(act)
         return act
@@ -253,22 +414,28 @@ class MainWindow(QMainWindow):
     # Layer management
     # ------------------------------------------------------------------
     def loadLayer(self, key, fmt):
-        """Ask for a file and load it as layer `key` (fmt: 'ogr' or 'txt')."""
+        """Ask for a file and load it as layer `key` (fmt: 'gpkg' or 'txt')."""
         title = LAYER_DEFS[key]['title']
+        if LAYER_DEFS[key].get('crs_warning') and not self._confirmProjectCRS(title):
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, 'Open %s file' % title, self.input_dir,
             options=QFileDialog.DontUseNativeDialog)
         if not path:
             return
 
-        if fmt == 'txt':
+        if fmt == 'txt' and LAYER_DEFS[key].get('txt_columns'):
+            layer = self._readColumnsTxt(path, key)
+            if layer is None:
+                return
+        elif fmt == 'txt':
             # header row with (at least) x, y columns; any other column
             # (s/l for nodes, name for obstacles, ...) is auto-detected and
             # kept as an attribute, readable with the Info tool.
             url = QUrl.fromLocalFile(path)
             query = QUrlQuery()
             for k, v in (('type', 'regexp'), ('delimiter', r'\s+'),
-                         ('crs', TXT_CRS), ('spatialIndex', 'yes'),
+                         ('crs', self.projectCRS), ('spatialIndex', 'yes'),
                          ('xField', 'x'), ('yField', 'y')):
                 query.addQueryItem(k, v)
             url.setQuery(query)
@@ -294,6 +461,95 @@ class MainWindow(QMainWindow):
                                    % (title, os.path.basename(path),
                                       layer.featureCount()), 5000)
 
+    def _confirmProjectCRS(self, title):
+        """ Warn that the file's X/Y will be read in the project CRS
+        (File > Set Project CRS); returns False if the user cancels. """
+        crs = QgsCoordinateReferenceSystem(self.projectCRS)
+        desc = crs.description() if crs.isValid() else '?'
+        reply = QMessageBox.warning(self, "CRS -- %s" % title,
+            "Os %s serao carregados usando o CRS do projeto:\n\n"
+            "    %s  --  %s\n\n"
+            "Se as coordenadas do arquivo estiverem em outro CRS, cancele e "
+            "ajuste em File > Set Project CRS... antes de carregar."
+            % (title, self.projectCRS, desc),
+            QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Ok)
+        return reply == QMessageBox.Ok
+
+    def _readColumnsTxt(self, path, key):
+        """ Read a header-less, whitespace-delimited ascii file whose
+        columns are fixed by LAYER_DEFS[key]['txt_columns'] into an
+        in-memory point layer (with a spatial index). A non-numeric first
+        line is taken as a header and skipped; any other bad line is
+        skipped and reported. Returns the layer, or None on failure. """
+        d = LAYER_DEFS[key]
+        columns = d['txt_columns']
+        dt_cols = d.get('txt_datetime')
+
+        layer = QgsVectorLayer('Point?crs=%s' % self.projectCRS, key, 'memory')
+        qtype = {float: QVariant.Double, int: QVariant.Int}
+        fields = [QgsField(name, qtype[typ]) for name, typ in columns]
+        if dt_cols:
+            fields.append(QgsField('data_hora', QVariant.String))
+        prov = layer.dataProvider()
+        prov.addAttributes(fields)
+        layer.updateFields()
+
+        feats, bad = [], []
+        try:
+            with open(path, 'r', errors='replace') as f:
+                for lineno, line in enumerate(f, 1):
+                    parts = line.split()
+                    if not parts:
+                        continue
+                    try:
+                        if len(parts) < len(columns):
+                            raise ValueError('expected %d columns, got %d'
+                                             % (len(columns), len(parts)))
+                        values = [typ(float(v)) if typ is int else typ(v)
+                                  for (_, typ), v in zip(columns, parts)]
+                    except ValueError:
+                        if lineno == 1 and not feats:
+                            continue          # header row
+                        bad.append(lineno)
+                        continue
+                    row = dict(zip((c[0] for c in columns), values))
+                    if dt_cols:
+                        values.append(self._julianToText(*(row[c] for c in dt_cols)))
+                    feat = QgsFeature(layer.fields())
+                    feat.setGeometry(QgsGeometry.fromPointXY(
+                        QgsPointXY(values[0], values[1])))
+                    feat.setAttributes(values)
+                    feats.append(feat)
+        except OSError as e:
+            QMessageBox.warning(self, "Layers", "Could not read %s:\n%s"
+                                % (path, e))
+            return None
+
+        if not feats:
+            QMessageBox.warning(self, "Layers",
+                "%s: no valid lines in %s\nExpected columns: %s"
+                % (d['title'], path, ' '.join(c[0] for c in columns)))
+            return None
+        prov.addFeatures(feats)
+        prov.createSpatialIndex()
+        layer.updateExtents()
+        if bad:
+            QMessageBox.warning(self, "Layers",
+                "%s: %d line(s) skipped (wrong format), e.g. line(s) %s"
+                % (d['title'], len(bad), ', '.join(map(str, bad[:10]))))
+        return layer
+
+    @staticmethod
+    def _julianToText(year, jday, hour, minute, sec):
+        """ (2026, 118, 16, 0, 0) -> '2026-04-28 16:00:00'; '' if invalid. """
+        try:
+            t = (datetime.datetime(int(year), 1, 1)
+                 + datetime.timedelta(days=int(jday) - 1, hours=hour,
+                                      minutes=minute, seconds=sec))
+        except (ValueError, OverflowError):
+            return ''
+        return t.strftime('%Y-%m-%d %H:%M:%S')
+
     def _applyStyle(self, key):
         layer = self.layers.get(key)
         if layer is None:
@@ -306,14 +562,267 @@ class MainWindow(QMainWindow):
         layer.setOpacity(st['opacity'])
         layer.triggerRepaint()
 
+    def _visibleKeys(self):
+        """Loaded + checked layers, in layer order (top first)."""
+        return [k for k in self.layerOrder
+                if k in self.layers and self.viewActions[k].isChecked()]
+
     def refreshCanvas(self, zoom=False):
-        """Show the loaded layers whose View checkbox is checked."""
-        visible = [self.layers[k] for k in LAYER_DEFS
-                   if k in self.layers and self.viewActions[k].isChecked()]
-        self.map_canvas.setLayers(visible)
+        """Show the loaded layers whose View checkbox is checked, in
+        layer order, and refresh the LAYER ORDER panel and the legend."""
+        self.map_canvas.setLayers([self.layers[k] for k in self._visibleKeys()])
         if zoom:
             self.map_canvas.zoomToFullExtent()
         self.map_canvas.refresh()
+        self._updateLayerOrderPanel()
+        self._updateLegend()
+
+    def _unloadLayer(self, key):
+        layer = self.layers.pop(key, None)
+        if layer is not None:
+            self.project.removeMapLayer(layer.id())
+        self.viewActions[key].setChecked(False)
+
+    def removeLayer(self, key):
+        """Layer Order > Remover camada: take the layer off the map (the
+        file on disk is not touched)."""
+        title = LAYER_DEFS[key]['title']
+        if QMessageBox.question(self, 'Remover camada',
+                "Remover a camada '%s' do mapa?\n\n"
+                "O arquivo original no disco nao sera apagado." % title,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
+            return
+        self._unloadLayer(key)
+        self.refreshCanvas()
+        self._saveParams()
+
+    def unloadAllLayers(self):
+        if not self.layers:
+            return
+        if QMessageBox.question(self, 'Descarregar Todas',
+                "Remover todas as camadas do mapa?\n\n"
+                "Os arquivos no disco nao serao apagados.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
+            return
+        for key in list(self.layers):
+            self._unloadLayer(key)
+        self.refreshCanvas()
+        self._saveParams()
+
+    def zoomToLayer(self, key):
+        layer = self.layers.get(key)
+        if layer is None:
+            return
+        extent = self.map_canvas.mapSettings().layerExtentToOutputExtent(
+            layer, layer.extent())
+        extent.scale(1.05)
+        self.map_canvas.setExtent(extent)
+        self.map_canvas.refresh()
+
+    # ------------------------------------------------------------------
+    # LAYER ORDER panel
+    # ------------------------------------------------------------------
+    def _symbolPixmap(self, key, size=16):
+        """Preview of the layer's current marker (with its opacity)."""
+        st = self.styles[key]
+        symbol = QgsMarkerSymbol.createSimple({
+            'color': st['color'].name(), 'size': str(st['size']),
+            'name': LAYER_DEFS[key]['shape']})
+        src = QgsSymbolLayerUtils.symbolPreviewPixmap(symbol, QSize(size, size))
+        pm = QPixmap(src.size())
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setOpacity(st['opacity'])
+        p.drawPixmap(0, 0, src)
+        p.end()
+        return pm
+
+    def _updateLayerOrderPanel(self):
+        lst = self.layerOrderList
+        lst.blockSignals(True)
+        try:
+            lst.clear()
+            for key in self.layerOrder:
+                layer = self.layers.get(key)
+                if layer is None:
+                    continue
+                title = LAYER_DEFS[key]['title']
+                item = QListWidgetItem(QIcon(self._symbolPixmap(key)),
+                                       "%s  (%d)" % (title, layer.featureCount()))
+                item.setData(Qt.UserRole, key)
+                item.setToolTip("%s -- %s\nDuplo clique / botao direito: "
+                                "cor, tamanho, opacidade"
+                                % (title, layer.source().split('?')[0]))
+                item.setFlags((item.flags() | Qt.ItemIsUserCheckable
+                               | Qt.ItemIsDragEnabled) & ~Qt.ItemIsDropEnabled)
+                item.setCheckState(Qt.Checked if self.viewActions[key].isChecked()
+                                   else Qt.Unchecked)
+                lst.addItem(item)
+        finally:
+            lst.blockSignals(False)
+        self.actLayerOrder.setChecked(self.layerOrderVisible)
+        show = self.layerOrderVisible and lst.count() > 0
+        self.layerOrderPanel.setVisible(show)
+        if show:
+            self._sizeLayerOrderPanel()
+            self._placePanel(self.layerOrderPanel, 'layer_order',
+                             lambda w: QPoint(10, 10))
+
+    def _sizeLayerOrderPanel(self):
+        panel, lst = self.layerOrderPanel, self.layerOrderList
+        user = self.panelGeom.get('layer_order_size')
+        if user:
+            panel.resize(int(user[0]), int(user[1]))
+            return
+        fm = QFontMetrics(lst.font())
+        text_w = max((fm.width(lst.item(i).text()) for i in range(lst.count())),
+                     default=0)
+        lst.setFixedHeight(min(270, lst.count() * (fm.height() + 10) + 10))
+        panel.adjustSize()
+        lst.setMinimumHeight(40)
+        lst.setMaximumHeight(16777215)
+        panel.resize(max(200, text_w + 90), panel.height())
+
+    def _onLayerOrderItemChanged(self, item):
+        key = item.data(Qt.UserRole)
+        if key not in self.viewActions:
+            return
+        self.viewActions[key].setChecked(item.checkState() == Qt.Checked)
+        # rebuilding the list from inside its own signal is unsafe -- defer
+        QTimer.singleShot(0, self.refreshCanvas)
+        self._saveParams()
+
+    def _onLayerOrderRowsMoved(self, *args):
+        lst = self.layerOrderList
+        order = [lst.item(i).data(Qt.UserRole) for i in range(lst.count())]
+        self.layerOrder = order + [k for k in self.layerOrder if k not in order]
+        QTimer.singleShot(0, self.refreshCanvas)
+        self._saveParams()
+
+    def _layerOrderContextMenu(self, pos):
+        lst = self.layerOrderList
+        item = lst.itemAt(pos)
+        key = item.data(Qt.UserRole) if item is not None else None
+        menu = QMenu(self)
+        if key:
+            menu.addAction('Layer Preferences (cor, tamanho, opacidade)...'
+                           ).triggered.connect(lambda _=False: self.editLayerStyle(key))
+            menu.addAction('Zoom na camada').triggered.connect(
+                lambda _=False: self.zoomToLayer(key))
+            menu.addSeparator()
+            menu.addAction('Remover camada').triggered.connect(
+                lambda _=False: self.removeLayer(key))
+        else:
+            menu.addAction('Ajustar tamanho aos nomes').triggered.connect(
+                lambda _=False: self._layerOrderAutoSize())
+        menu.addAction('Descarregar Todas').triggered.connect(
+            lambda _=False: self.unloadAllLayers())
+        menu.exec_(lst.viewport().mapToGlobal(pos))
+
+    def _layerOrderResized(self, size):
+        self.panelGeom['layer_order_size'] = [size.width(), size.height()]
+        self._saveParams()
+
+    def _layerOrderAutoSize(self):
+        self.panelGeom.pop('layer_order_size', None)
+        self._updateLayerOrderPanel()
+        self._saveParams()
+
+    def setLayerOrderVisible(self, visible):
+        self.layerOrderVisible = bool(visible)
+        self._updateLayerOrderPanel()
+        self._saveParams()
+
+    # ------------------------------------------------------------------
+    # Legend
+    # ------------------------------------------------------------------
+    def _buildLegendPixmap(self, keys):
+        font = self.font()
+        title_font = self.font()
+        title_font.setBold(True)
+        fm, tfm = QFontMetrics(font), QFontMetrics(title_font)
+        icon, pad, gap = 16, 8, 6
+        row_h = max(icon, fm.height()) + 4
+        rows = ["%s  (%d)" % (LAYER_DEFS[k]['title'], self.layers[k].featureCount())
+                for k in keys]
+        title = "LEGENDA"
+        w = max([tfm.width(title) + 24] +
+                [icon + gap + fm.width(r) for r in rows]) + 2 * pad
+        h = pad + tfm.height() + 4 + row_h * len(rows) + pad
+        pm = QPixmap(w, h)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(150, 150, 150), 1))
+        p.setBrush(QColor(255, 255, 255, 225))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 5, 5)
+        p.setPen(QColor(40, 40, 40))
+        p.setFont(title_font)
+        y = pad
+        p.drawText(pad, y + tfm.ascent(), title)
+        y += tfm.height() + 4
+        p.setFont(font)
+        for key, text in zip(keys, rows):
+            p.drawPixmap(pad, y + (row_h - icon) // 2, self._symbolPixmap(key, icon))
+            p.drawText(pad + icon + gap, y + (row_h + fm.ascent() - fm.descent()) // 2,
+                       text)
+            y += row_h
+        p.end()
+        return pm
+
+    def _updateLegend(self):
+        self.actLegend.setChecked(self.legendVisible)
+        keys = self._visibleKeys()
+        if not self.legendVisible or not keys:
+            self.legend.hide()
+            return
+        pm = self._buildLegendPixmap(keys)
+        self.legend.setPixmap(pm)
+        self.legend.resize(pm.size())
+        self.legend.show()
+        self.legend.raise_()
+        self._placePanel(self.legend, 'legend',
+                         lambda w: QPoint(self.map_canvas.width() - w.width() - 10, 10))
+
+    def setLegendVisible(self, visible):
+        self.legendVisible = bool(visible)
+        self._updateLegend()
+        self._saveParams()
+
+    def _resetLegendPosition(self):
+        self.panelGeom.pop('legend', None)
+        self._updateLegend()
+        self._saveParams()
+
+    # ------------------------------------------------------------------
+    # Panel placement (shared by LAYER ORDER and the legend)
+    # ------------------------------------------------------------------
+    def _placePanel(self, widget, key, default_pos):
+        pos = self.panelGeom.get(key)
+        pos = QPoint(int(pos[0]), int(pos[1])) if pos else default_pos(widget)
+        widget.move(clamp_to_parent(widget, pos))
+
+    def _panelMoved(self, key, pos):
+        self.panelGeom[key] = [pos.x(), pos.y()]
+        self._saveParams()
+
+    def resetPanels(self):
+        self.panelGeom = {}
+        self.layerOrderVisible = self.legendVisible = True
+        self.refreshCanvas()
+        self._saveParams()
+
+    def eventFilter(self, obj, event):
+        if obj is self.map_canvas and event.type() == QEvent.Resize:
+            if self.layerOrderPanel.isVisible():
+                self._placePanel(self.layerOrderPanel, 'layer_order',
+                                 lambda w: QPoint(10, 10))
+            if self.legend.isVisible():
+                self._placePanel(self.legend, 'legend',
+                                 lambda w: QPoint(self.map_canvas.width() - w.width() - 10, 10))
+        return QMainWindow.eventFilter(self, obj, event)
 
     def toggleLayer(self, key, checked):
         if checked and key not in self.layers:
@@ -355,17 +864,44 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Preferences
     # ------------------------------------------------------------------
-    def setInputDir(self):
-        d = QFileDialog.getExistingDirectory(self, "Input folder", self.input_dir)
+    def setWorkDir(self):
+        """ File > Work Directory...: one folder used both as where the
+        "Open file" dialogs start (input_dir) and for outputs (output_dir).
+        Kept as two keys in the params/project .json for compatibility. """
+        d = QFileDialog.getExistingDirectory(self, "Work Directory",
+                                             self.output_dir or self.input_dir)
         if d:
             self.input_dir = d
-            self._saveParams()
-
-    def setOutputDir(self):
-        d = QFileDialog.getExistingDirectory(self, "Output folder", self.output_dir)
-        if d:
             self.output_dir = d
             self._saveParams()
+
+    def setProjectCRS(self):
+        dlg = QgsProjectionSelectionDialog(self)
+        dlg.setCrs(QgsCoordinateReferenceSystem(self.projectCRS))
+        if not dlg.exec_():
+            return
+        new_crs = dlg.crs()
+        if not new_crs.isValid():
+            QMessageBox.warning(self, "Project CRS",
+                                "CRS invalido, mantendo o anterior.")
+            return
+        self.projectCRS = new_crs.authid()
+        self._applyCRS()
+        self._saveParams()
+        QMessageBox.information(self, "Project CRS",
+            "CRS do projeto definido para: %s\n\n"
+            "Vale para os proximos arquivos .txt carregados; camadas ja "
+            "carregadas mantem o CRS com que foram lidas." % self.projectCRS)
+
+    def _applyCRS(self):
+        """ Push self.projectCRS onto the QGIS project, the map canvas
+        (layers in other CRSs are reprojected on the fly) and the status
+        bar readout. """
+        crs = QgsCoordinateReferenceSystem(self.projectCRS)
+        if crs.isValid():
+            self.project.setCrs(crs)
+            self.map_canvas.setDestinationCrs(crs)
+        self.lblCRS.setText(self.projectCRS)
 
     def colorDialog(self):
         col = QColorDialog.getColor(self.canvasColor, self)
@@ -374,61 +910,139 @@ class MainWindow(QMainWindow):
             self.map_canvas.setCanvasColor(col)
             self._saveParams()
 
-    def setLayerColor(self, key):
-        col = QColorDialog.getColor(self.styles[key]['color'], self)
-        if col.isValid():
-            self.styles[key]['color'] = col
-            self._applyStyle(key)
-            self._saveParams()
+    def editLayerStyle(self, key):
+        """ Layer Preferences for one layer: color, marker size and
+        opacity in a single dialog. Changes are previewed live on the map
+        and legend; Cancel puts the previous style back. """
+        if key not in self.styles:
+            return
+        st = self.styles[key]
+        original = dict(st)
 
-    def setLayerSize(self, key):
-        title = LAYER_DEFS[key]['title']
-        val, ok = QInputDialog.getDouble(self, "%s size" % title,
-                                         "Marker size:",
-                                         self.styles[key]['size'], 0.5, 20.0, 1)
-        if ok:
-            self.styles[key]['size'] = val
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Layer Preferences -- %s" % LAYER_DEFS[key]['title'])
+        form = QFormLayout(dlg)
+
+        color_btn = QPushButton()
+        color_btn.setMinimumWidth(80)
+
+        def paint_btn():
+            color_btn.setStyleSheet("background-color: %s;" % st['color'].name())
+
+        def pick_color():
+            c = QColorDialog.getColor(st['color'], dlg)
+            if c.isValid():
+                st['color'] = c
+                paint_btn()
+                preview()
+        paint_btn()
+        color_btn.clicked.connect(pick_color)
+        form.addRow("Cor:", color_btn)
+
+        size = QDoubleSpinBox()
+        size.setRange(0.5, 20.0)
+        size.setSingleStep(0.5)
+        size.setDecimals(1)
+        size.setSuffix(" mm")
+        size.setValue(float(st['size']))
+        form.addRow("Tamanho:", size)
+
+        opac_row = QHBoxLayout()
+        opac = QSlider(Qt.Horizontal)
+        opac.setRange(0, 100)
+        opac.setValue(int(round(float(st['opacity']) * 100)))
+        opac_lbl = QLabel()
+        opac_lbl.setMinimumWidth(40)
+        opac_row.addWidget(opac, 1)
+        opac_row.addWidget(opac_lbl)
+        form.addRow("Opacidade:", opac_row)
+
+        def preview(*_):
+            st['size'] = size.value()
+            st['opacity'] = opac.value() / 100.0
+            opac_lbl.setText("%d%%" % opac.value())
             self._applyStyle(key)
-            self._saveParams()
+            self._updateLayerOrderPanel()
+            self._updateLegend()
+        size.valueChanged.connect(preview)
+        opac.valueChanged.connect(preview)
+        opac_lbl.setText("%d%%" % opac.value())
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+
+        if dlg.exec_() != QDialog.Accepted:
+            st.update(original)
+        self._applyStyle(key)
+        self._updateLayerOrderPanel()
+        self._updateLegend()
+        self._saveParams()
 
     # ------------------------------------------------------------------
     # Help
     # ------------------------------------------------------------------
-    def showHelp(self):
+    def _showHtmlDialog(self, title, html, width=650, height=500):
         dlg = QDialog(self)
-        dlg.setWindowTitle("Manual")
-        dlg.resize(650, 500)
+        dlg.setWindowTitle(title)
+        dlg.resize(width, height)
         layout = QVBoxLayout(dlg)
         text = QTextEdit(dlg)
         text.setReadOnly(True)
-        text.setHtml(HELP_HTML)
+        text.setHtml(html)
         layout.addWidget(text)
         close_btn = QPushButton("Close", dlg)
         close_btn.clicked.connect(dlg.close)
         layout.addWidget(close_btn)
         dlg.exec_()
 
+    def showHelp(self):
+        self._showHtmlDialog("Manual", HELP_HTML)
+
     def showAbout(self):
         QMessageBox.about(self, "About",
-            "OBN Design Template v%s\n\n"
-            "Minimal starting point (map canvas + Nodes/Obstacles layers), "
-            "derived from the OBN Design app." % APP_VERSION)
+            "%s %s\n\n"
+            "Map viewer for PRM/OBN receivers, nodes and obstacles, "
+            "derived from the OBN Design app." % (APP_NAME, APP_VERSION))
 
     # ------------------------------------------------------------------
-    # Persisted settings (small JSON file next to prmMenu.py).
-    # Keys: input_dir, output_dir, canvas_color, view_statusbar and, per
-    # layer, <key>_color / <key>_size / <key>_opacity / view_<key>_layer
-    # (the latter is informational only: nothing is auto-loaded at start).
+    # Settings / project files.
+    # The same dict (_buildParamsDict) is written to the app's own
+    # params file (next to prmMenu.py, restored at every start) and to
+    # the project .json files of File > Save Project (As) / Open Project.
+    # Keys: input_dir, output_dir, project_crs, canvas_color,
+    # view_statusbar and, per layer, <key>_color / <key>_size /
+    # <key>_opacity / view_<key>_layer. Layers themselves are NOT saved --
+    # reload them from the Load layers menu after opening a project.
     # ------------------------------------------------------------------
     def _paramsFilePath(self):
         return os.path.join(APP_DIR, PARAMS_FILENAME)
 
-    def _loadParams(self):
-        try:
-            with open(self._paramsFilePath(), 'r') as f:
-                params = json.load(f)
-        except (OSError, ValueError):
-            return
+    def _buildParamsDict(self):
+        params = {
+            'input_dir': self.input_dir,
+            'output_dir': self.output_dir,
+            'project_crs': self.projectCRS,
+            'canvas_color': self.canvasColor.name(),
+            'view_statusbar': self.viewStatusbar,
+            'layer_order': list(self.layerOrder),
+            'layer_order_visible': self.layerOrderVisible,
+            'legend_visible': self.legendVisible,
+            'panel_geometry': dict(self.panelGeom),
+        }
+        for key, st in self.styles.items():
+            act = self.viewActions.get(key)
+            params[key + '_color'] = st['color'].name()
+            params[key + '_size'] = st['size']
+            params[key + '_opacity'] = st['opacity']
+            params['view_%s_layer' % key] = bool(act and act.isChecked())
+        return params
+
+    def _applyParams(self, params):
+        """ Set the in-memory state from a params dict; anything missing
+        or invalid keeps its current value. Doesn't touch the widgets --
+        call _syncUIFromState() afterwards once the UI exists. """
         if not isinstance(params, dict):
             return
 
@@ -446,30 +1060,188 @@ class MainWindow(QMainWindow):
 
         self.input_dir = _dir('input_dir', self.input_dir)
         self.output_dir = _dir('output_dir', self.output_dir)
+        crs = params.get('project_crs')
+        if isinstance(crs, str) and QgsCoordinateReferenceSystem(crs).isValid():
+            self.projectCRS = crs
         self.canvasColor = _color('canvas_color', self.canvasColor)
         self.viewStatusbar = bool(params.get('view_statusbar', self.viewStatusbar))
+        order = params.get('layer_order')
+        if isinstance(order, list):
+            order = [k for k in order if k in LAYER_DEFS]
+            self.layerOrder = order + [k for k in LAYER_DEFS if k not in order]
+        self.layerOrderVisible = bool(params.get('layer_order_visible',
+                                                 self.layerOrderVisible))
+        self.legendVisible = bool(params.get('legend_visible', self.legendVisible))
+        geom = params.get('panel_geometry')
+        if isinstance(geom, dict):
+            self.panelGeom = {k: v for k, v in geom.items()
+                              if isinstance(v, list) and len(v) == 2
+                              and all(isinstance(n, (int, float)) for n in v)}
         for key, st in self.styles.items():
             st['color'] = _color(key + '_color', st['color'])
             st['size'] = _number(key + '_size', st['size'])
             st['opacity'] = _number(key + '_opacity', st['opacity'])
 
-    def _saveParams(self):
-        params = {
-            'input_dir': self.input_dir,
-            'output_dir': self.output_dir,
-            'canvas_color': self.canvasColor.name(),
-            'view_statusbar': self.viewStatusbar,
-        }
-        for key, st in self.styles.items():
-            params[key + '_color'] = st['color'].name()
-            params[key + '_size'] = st['size']
-            params[key + '_opacity'] = st['opacity']
-            params['view_%s_layer' % key] = self.viewActions[key].isChecked()
+    def _syncUIFromState(self):
+        """ Push the in-memory state onto the widgets (statusbar, canvas
+        color, CRS, layer styles) and redraw -- used at startup and by
+        File > Open/New Project. """
+        self.viewStatAct.setChecked(self.viewStatusbar)
+        self.statusbar.setVisible(self.viewStatusbar)
+        self.map_canvas.setCanvasColor(self.canvasColor)
+        self._applyCRS()
+        for key in self.layers:
+            self._applyStyle(key)
+        self.refreshCanvas()
+
+    def _loadParams(self):
         try:
-            with open(self._paramsFilePath(), 'w') as f:
-                json.dump(params, f, indent=2)
+            with open(self._paramsFilePath(), 'r') as f:
+                self._applyParams(json.load(f))
+        except (OSError, ValueError):
+            pass
+
+    def _writeJson(self, path, params):
+        with open(path, 'w') as f:
+            json.dump(params, f, indent=2)
+
+    def _saveParams(self):
+        """ Persist the settings to the app's params file and, if a
+        project is open, to that project's .json too -- so a change made
+        while a project is open isn't left only in the app's defaults. """
+        params = self._buildParamsDict()
+        try:
+            self._writeJson(self._paramsFilePath(), params)
         except OSError as e:
             self.statusbar.showMessage('Could not save settings: %s' % e, 5000)
+        if self.currentProjectPath:
+            try:
+                self._writeJson(self.currentProjectPath, params)
+            except OSError as e:
+                QMessageBox.warning(self, "Project",
+                    "A opcao foi alterada para esta sessao, mas nao foi "
+                    "possivel atualizar o projeto aberto (%s): %s"
+                    % (self.currentProjectPath, e))
+
+    def newProject(self):
+        reply = QMessageBox.question(self, "New Project",
+            "Start a new project?\n\nEvery layer currently on the map will "
+            "be unloaded, and all settings (folder, CRS, Preferences, View) "
+            "will go back to their defaults. Anything not already written "
+            "to a project file (Save Project) will be lost. Files on disk "
+            "are not touched.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+        for key in list(self.layers):
+            self._unloadLayer(key)
+        self.currentProjectPath = None
+        self._applyParams(self._factoryDefaultParams)
+        self._syncUIFromState()
+        self._saveParams()
+        self._updateTitle()
+        QMessageBox.information(self, "New Project",
+            "New project started -- settings reset to their defaults. Use "
+            "File > Work Directory... to choose where to read/write this "
+            "project's files.")
+
+    def saveProject(self):
+        """ File > Save Project: write straight to the open project file;
+        with no project open yet, behaves like Save Project As. """
+        if not self.currentProjectPath:
+            self.saveProjectAs()
+            return
+        try:
+            self._writeJson(self.currentProjectPath, self._buildParamsDict())
+        except OSError as e:
+            QMessageBox.warning(self, "Save Project",
+                "Could not save project (%s): %s" % (self.currentProjectPath, e))
+            return
+        self.statusbar.showMessage("Project saved: %s"
+                                   % self.currentProjectPath, 4000)
+
+    def saveProjectAs(self):
+        default_dir = self.output_dir or self.input_dir or APP_DIR
+        path, _ = QFileDialog.getSaveFileName(self, "Save Project As",
+            os.path.join(default_dir, "prm_project.json"), "JSON (*.json)",
+            options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+        if not path.lower().endswith('.json'):
+            path += '.json'
+        try:
+            self._writeJson(path, self._buildParamsDict())
+        except OSError as e:
+            QMessageBox.warning(self, "Save Project",
+                                "Could not save project (%s): %s" % (path, e))
+            return
+        self.currentProjectPath = path
+        self._updateTitle()
+        QMessageBox.information(self, "Save Project",
+                                "Project saved to:\n%s" % path)
+
+    def openProjectFile(self):
+        """ File > Open Project: apply the settings saved in a project
+        .json. Layers are not stored there -- reload them from Layers. """
+        default_dir = self.output_dir or self.input_dir or APP_DIR
+        path, _ = QFileDialog.getOpenFileName(self, "Open Project",
+            default_dir, "JSON (*.json)",
+            options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+        try:
+            with open(path, 'r') as f:
+                params = json.load(f)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Open Project",
+                                "Could not read project (%s): %s" % (path, e))
+            return
+        if not isinstance(params, dict):
+            QMessageBox.warning(self, "Open Project",
+                                "Not a project file: %s" % path)
+            return
+        self._applyParams(params)
+        self.currentProjectPath = path
+        self._syncUIFromState()
+        self._saveParams()
+        self._updateTitle()
+        QMessageBox.information(self, "Open Project",
+                                "Project loaded from:\n%s" % path)
+
+    def showProjectInfo(self):
+        """ File > Show Project Info: read-only dump of the current
+        settings and loaded layers. """
+        p = self._buildParamsDict()
+        lines = ["<h3>Project file</h3>"]
+        if self.currentProjectPath:
+            lines.append("<p><b>%s</b></p>" % self.currentProjectPath)
+        else:
+            lines.append("<p>(none -- using the app's own default settings)</p>")
+        lines.append("<h3>Folder / CRS</h3>")
+        lines.append("<p>Work directory: %s<br>Project CRS: %s<br>"
+                     "Canvas color: %s</p>"
+                     % (p['input_dir'], p['project_crs'], p['canvas_color']))
+        lines.append("<h3>Layers</h3><p>")
+        rows = []
+        for key, d in LAYER_DEFS.items():
+            layer = self.layers.get(key)
+            loaded = ("loaded (%d features, %s), %s"
+                      % (layer.featureCount(), layer.crs().authid(),
+                         "visible" if p['view_%s_layer' % key] else "hidden")
+                      if layer else "not loaded")
+            rows.append("<b>%s</b>: %s, size %.1f, opacity %.2f -- %s"
+                        % (d['title'], p[key + '_color'], p[key + '_size'],
+                           p[key + '_opacity'], loaded))
+        lines.append("<br>".join(rows) + "</p>")
+        lines.append("<p>Layer order (topo primeiro): %s</p>" % " &gt; ".join(
+            LAYER_DEFS[k]['title'] for k in self.layerOrder))
+        self._showHtmlDialog("Project Info", "".join(lines), 600, 400)
+
+    def _updateTitle(self):
+        title = "%s %s" % (APP_NAME, APP_VERSION)
+        if self.currentProjectPath:
+            title += " -- %s" % os.path.basename(self.currentProjectPath)
+        self.setWindowTitle(title)
 
     def closeEvent(self, event):
         self._saveParams()

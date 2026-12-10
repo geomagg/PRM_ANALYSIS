@@ -6,5 +6,5 @@ def Map(app):
 
     # set the main window and show it
     mw = MainWindow()
-    mw.show()
+    mw.showMaximized()
     app.exec_()
