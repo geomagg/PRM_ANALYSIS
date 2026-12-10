@@ -1,14 +1,11 @@
-from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayout,
-qApp, QApplication, QLabel, QPushButton,QLCDNumber, QSlider, QGridLayout,
-QFileDialog, QTextEdit, QFrame, QActionGroup,QMessageBox, QColorDialog, QStatusBar)
-from qgis.gui import QgsMapToolIdentify
+import math
 
 from PyQt5.QtCore import pyqtSignal, Qt
 from PyQt5.QtGui import QColor
+from PyQt5.QtWidgets import QMessageBox
 from qgis.core import (QgsGeometry, QgsPointXY, QgsRectangle, QgsWkbTypes,
                        QgsFeatureRequest, QgsSpatialIndex)
-from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand
-import math
+from qgis.gui import QgsMapToolEmitPoint, QgsMapToolIdentify, QgsRubberBand
 
 
 class ConnectTool(QgsMapToolEmitPoint):
@@ -29,7 +26,8 @@ class ConnectTool(QgsMapToolEmitPoint):
             if self.rubberband:
                 self.rubberband.reset()
             else:
-                self.rubberband = QgsRubberBand(self.canvas, False)
+                self.rubberband = QgsRubberBand(self.canvas,
+                                                QgsWkbTypes.LineGeometry)
                 self.rubberband.setColor(QColor(Qt.blue))
             # set the geometry for the rubberband
             points = [self.start_point, point]
@@ -50,37 +48,42 @@ class ConnectTool(QgsMapToolEmitPoint):
             self.start_point = None
             self.end_point = None
 
+    def deactivate(self):
+        # switching to another tool mid-measurement: drop the half-drawn
+        # line instead of leaving it on the canvas
+        self.start_point = None
+        self.end_point = None
+        if self.rubberband:
+            self.rubberband.reset(QgsWkbTypes.LineGeometry)
+        QgsMapToolEmitPoint.deactivate(self)
+
 
 class infoTool(QgsMapToolIdentify):
+    """ Map tool to show every attribute (plus X/Y) of the point clicked,
+    on whichever visible vector layer is on top. Works for any layer --
+    it doesn't assume specific column names. """
 
     def __init__(self, canvas):
         self.windows = canvas
         QgsMapToolIdentify.__init__(self, canvas)
 
     def canvasReleaseEvent(self, event):
-        found_features = self.identify(event.x(), event.y(),
-                                       self.TopDownStopAtFirst,
-                                       self.VectorLayer)
+        found = self.identify(event.x(), event.y(),
+                              self.TopDownStopAtFirst, self.VectorLayer)
+        if not found:
+            return
 
-        if len(found_features) > 0:
-            layer = found_features[0].mLayer
-            feature = found_features[0].mFeature
-            geometry = feature.geometry()
-            info = []
-            line = feature.attribute("L")
-            station = feature.attribute("S")
-            print("Line:", line)
-            print("Station:", station)
+        layer = found[0].mLayer
+        feature = found[0].mFeature
+        info = ["%s: %s" % (field.name(), feature.attribute(field.name()))
+                for field in feature.fields()]
+        geometry = feature.geometry()
+        if geometry and not geometry.isEmpty():
+            pt = geometry.centroid().asPoint()
+            info.append("X/Y: %0.1f, %0.1f" % (pt.x(), pt.y()))
 
-            info.append("Line/Station: %s, %s" % (line, station))
-
-            X = geometry.asPoint().x()
-            Y = geometry.asPoint().y()
-            info.append("X/Y: %0.1f, %0.1f" % (X, Y))
-
-            QMessageBox.information(self.windows,
-                                    "Line & Station",
-                                    "\n".join(info))
+        QMessageBox.information(self.windows, "Info -- %s" % layer.name(),
+                                "\n".join(info))
 
 
 class RectSelectTool(QgsMapToolEmitPoint):
