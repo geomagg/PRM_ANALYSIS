@@ -63,6 +63,11 @@ PROJECT_FILENAME = "prm_project.json"
 # and assumed for the X/Y columns of .txt files.
 DEFAULT_CRS = "EPSG:31983"
 
+# Institution logo drawn in the bottom-left corner of the map canvas (same
+# idea as the PRIO logo in nodesqc); compiled into icons.py from coppe.png.
+LOGO_RESOURCE = ":/icons/coppe.png"
+LOGO_HEIGHT = 44
+
 # Marker shapes offered in Layer Preferences: (QGIS name, label).
 MARKER_SHAPES = (
     ('circle', 'Circulo'), ('square', 'Quadrado'), ('diamond', 'Losango'),
@@ -249,6 +254,20 @@ class MainWindow(QMainWindow):
             on_resized=self._layerOrderResized,
             on_close=lambda: self.setLayerOrderVisible(False))
         self.layerOrderPanel.hide()
+
+        # COPPE logo (bottom-left): mouse-transparent, never blocks the map;
+        # kept in the corner on resize (eventFilter) and included in
+        # snapshots since it is a child of the canvas.
+        self.logoLabel = None
+        logo = QPixmap(LOGO_RESOURCE)
+        if not logo.isNull():
+            self.logoLabel = QLabel(self.map_canvas)
+            self.logoLabel.setPixmap(logo.scaledToHeight(
+                LOGO_HEIGHT, Qt.SmoothTransformation))
+            self.logoLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            self.logoLabel.adjustSize()
+            self.logoLabel.raise_()   # above the map; panels raise above it
+            self._positionLogo()
 
         # Legend (top-right): symbol + name + point count of every visible
         # layer, in layer order. Drag to move, double-click = back to corner.
@@ -737,6 +756,7 @@ class MainWindow(QMainWindow):
         show = self.layerOrderVisible and lst.count() > 0
         self.layerOrderPanel.setVisible(show)
         if show:
+            self.layerOrderPanel.raise_()
             self._sizeLayerOrderPanel()
             self._placePanel(self.layerOrderPanel, 'layer_order',
                              lambda w: QPoint(10, 10))
@@ -885,8 +905,15 @@ class MainWindow(QMainWindow):
         self.refreshCanvas()
         self._saveParams()
 
+    def _positionLogo(self):
+        if self.logoLabel is not None:
+            margin = 10
+            self.logoLabel.move(margin, max(self.map_canvas.height()
+                                            - self.logoLabel.height() - margin, 0))
+
     def eventFilter(self, obj, event):
         if obj is self.map_canvas and event.type() == QEvent.Resize:
+            self._positionLogo()
             if self.layerOrderPanel.isVisible():
                 self._placePanel(self.layerOrderPanel, 'layer_order',
                                  lambda w: QPoint(10, 10))
