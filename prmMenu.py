@@ -134,7 +134,7 @@ HELP_HTML = """
 <p>Este e um template minimo, derivado do app OBN Design, com o mapa e as
 camadas de pontos <b>Nodes</b>, <b>Obstacles (obstrucoes)</b>, <b>PRM
 receivers</b> e <b>OBN receivers</b>.</p>
-<p><b>Load layers > Input GPKG layers...</b> -- carrega quantas camadas
+<p><b>Load layers > Input GPKG layers...</b> (Ctrl+S) -- carrega quantas camadas
 quiser (GeoPackage, shapefile ou qualquer formato que o OGR leia; pontos,
 linhas ou poligonos; varios arquivos de uma vez). Para cada camada o
 programa pede um <b>nome (apelido)</b>, sugerindo o nome do arquivo; a
@@ -366,6 +366,7 @@ class MainWindow(QMainWindow):
         gpkgAct = QAction(QIcon(':/icons/open.png'), 'Input GPKG layers...', self)
         gpkgAct.setStatusTip('Load one or more GeoPackage (or other OGR) layers; '
                              'each one gets a name you choose')
+        gpkgAct.setShortcut('Ctrl+S')
         gpkgAct.triggered.connect(self.inputGpkgLayers)
         layerMenu.addAction(gpkgAct)
         for fmt, label, tip in (('txt', 'New ascii layers', 'ascii .txt'),):

@@ -37,7 +37,7 @@ python3 -c "from qgis.core import QgsApplication; from Map import Map; app = Qgs
 Todas sao camadas de **pontos**, carregaveis pelo menu **Load layers**
 (mesma organizacao do nodesqc):
 
-- **Input GPKG layers...**: quantas camadas quiser, de GeoPackage,
+- **Input GPKG layers...** (Ctrl+S): quantas camadas quiser, de GeoPackage,
   shapefile ou qualquer formato que o OGR leia (pontos, linhas ou
   poligonos; da para escolher varios arquivos de uma vez, e cada tabela
   de um .gpkg vira uma camada). Para cada camada o programa **pede um
