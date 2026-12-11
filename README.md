@@ -1,9 +1,9 @@
-# OBN Design Template (Nodes + Obstacles)
+# PRM analysis 1.0
 
-Ponto de partida minimo para um novo projeto em **PyQt5 + PyQGIS**, derivado
-do app "OBN Design" (mapMenu.py original). Mantem apenas o essencial do mapa
-e das ferramentas de navegacao, com duas camadas de pontos: **Nodes** e
-**Obstacles** (obstrucoes).
+Visualizador de mapa em **PyQt5 + PyQGIS**, derivado do app "OBN Design"
+(mapMenu.py original) e do nodesqc: **PRM receivers** e **OBN receivers**
+(ascii) e quantas camadas GPKG forem necessarias, com Layer Order, legenda,
+snapshots e projetos.
 
 ## O que tem aqui
 
@@ -11,15 +11,15 @@ e das ferramentas de navegacao, com duas camadas de pontos: **Nodes** e
 |---|---|
 | `prm` | Script de entrada (`#!/usr/bin/python3`) -- inicializa o QGIS e chama `Map.py` |
 | `Map.py` | Cria a `QgsApplication`, instancia `MainWindow` e roda o loop do Qt |
-| `prmMenu.py` | Janela principal -- canvas do mapa, menus, toolbar, carregamento das camadas Nodes/Obstacles |
+| `prmMenu.py` | Janela principal -- canvas do mapa, menus, toolbar, carregamento das camadas |
 | `snapshots.py` | Snapshots do mapa (PNG em `SNAPSHOTS/`) e o visualizador: ver, reordenar, comparar, renomear, apagar |
 | `map_panels.py` | Caixas flutuantes sobre o mapa (Layer Order e Legenda): mover, esticar, fechar |
 | `map_tool.py` | Ferramentas de mapa reutilizaveis: `ConnectTool` (distancia/azimute), `infoTool` (identificar feicao), `RectSelectTool`/`CircleSelectTool`/`PointPickTool`/`MoveSelectionTool` (prontas para quando o projeto precisar de selecao/edicao de pontos -- nao usadas no template ainda) |
 | `icons.py` / `icons.qrc` | Recursos Qt compilados (icones do menu/toolbar) -- `icons.qrc` e a fonte, `icons.py` e o resultado de `pyrcc5 icons.qrc -o icons.py` |
 | `coppe.png` | Logo COPPE/UFRJ desenhado no canto inferior esquerdo do mapa (compilado no `icons.py`; aparece tambem nos snapshots) |
 | `*.png` | Icones-fonte usados no `icons.qrc` (guardados para o caso de precisar recompilar `icons.py`) |
-| `nodes.txt` | Exemplo de arquivo de nodes (formato .txt) |
-| `obstacles.txt` | Exemplo de arquivo de obstrucoes (formato .txt) |
+| `nodes.txt` | Exemplo no formato `x y s l` (OBN receivers) |
+| `obstacles.txt` | Exemplo antigo (`x y name`), nao usado mais pelo menu |
 | `prm.spec` | Spec do PyInstaller, para empacotar como executavel standalone |
 
 ## Como rodar
@@ -34,8 +34,7 @@ python3 -c "from qgis.core import QgsApplication; from Map import Map; app = Qgs
 
 ## Camadas
 
-Todas sao camadas de **pontos**, carregaveis pelo menu **Load layers**
-(mesma organizacao do nodesqc):
+Carregadas pelo menu **Load layers** (mesma organizacao do nodesqc):
 
 - **Input GPKG layers...** (Ctrl+S): quantas camadas quiser, de GeoPackage,
   shapefile ou qualquer formato que o OGR leia (pontos, linhas ou
@@ -47,27 +46,25 @@ Todas sao camadas de **pontos**, carregaveis pelo menu **Load layers**
   apelido depois. Nome e estilo ficam lembrados (`gpkg_styles` nas
   configuracoes/projeto) para a proxima vez que o mesmo arquivo/tabela
   for carregado.
-- **New ascii layers**: Nodes, Obstacles e, separados, **PRM receivers** e
-  **OBN receivers** -- texto delimitado por espacos/tabs, com uma linha de
-  cabecalho.
+- **New ascii layers**: **PRM receivers** e **OBN receivers** -- texto
+  delimitado por espacos/tabs.
 
 Formatos dos .txt:
 
-- **nodes.txt**, **OBN receivers**: colunas `x y s l` (X, Y, station,
-  line) -- mesmo formato do app OBN Design original.
+- **OBN receivers**: com cabecalho, colunas `x y s l` (X, Y, station,
+  line) -- mesmo formato do app OBN Design original (ver `nodes.txt`).
 - **PRM receivers** (`coord.txt`, **sem cabecalho**): colunas
   `x y z ANO DIA HORA MIN SEG`, com DIA = dia juliano. Vira uma camada em
   memoria com esses campos e mais um `data_hora` calculado
   (ex.: `2026 118 16 0 0` -> `2026-04-28 16:00:00`), visivel no **Info**.
   O layout fica em `txt_columns`/`txt_datetime` no `LAYER_DEFS`.
-- **obstacles.txt**: colunas `x y name` (X, Y, e um identificador opcional,
-  ex.: nome da plataforma/ancora). Qualquer coluna extra alem de X/Y e
-  detectada automaticamente e fica disponivel como atributo (visivel com a
-  ferramenta **Info** da toolbar).
+Qualquer coluna extra alem de X/Y e detectada automaticamente e fica
+disponivel como atributo (visivel com a ferramenta **Info** da toolbar).
 
-Nodes sao desenhados como circulos azuis, Obstacles como triangulos
-vermelhos, PRM receivers como quadrados verdes e OBN receivers como
-losangos laranja (cores/tamanhos ajustaveis em **Preferences**).
+PRM receivers sao desenhados como quadrados verdes e OBN receivers como
+losangos laranja (simbolo/cor/tamanho/opacidade ajustaveis no Layer Order
+ou em **Preferences > Layer Preferences**). Nodes/obstaculos em GPKG entram
+pelo **Input GPKG layers**.
 
 ## Layer Order e Legenda (mesmo esquema do nodesqc)
 

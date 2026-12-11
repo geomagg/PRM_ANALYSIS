@@ -28,21 +28,17 @@ import snapshots
 import icons  # noqa: F401 -- registers the ":/icons/..." Qt resources
 
 # ---------------------------------------------------------------------------
-# OBN Design -- Template (Nodes + Obstacles)
+# PRM analysis -- map viewer derived from the OBN Design app.
 #
-# Trimmed-down starting point for a new project: keeps only the map canvas,
-# its navigation tools (Pan/Zoom/Info/Connect) and a few point layers:
-#   - nodes          -- e.g. stations, sample points
-#   - obstacles      -- e.g. platforms, anchors, exclusion points
-#   - prm_receivers  -- PRM receivers (ascii only)
-#   - obn_receivers  -- OBN receivers (ascii only)
-# They can be loaded from a GeoPackage (or any OGR format) or from a plain
-# whitespace-delimited .txt file with a header row (see nodes.txt /
-# obstacles.txt for the expected format).
+# Two kinds of layers:
+#   - fixed ascii layers (LAYER_DEFS): PRM receivers (coord.txt) and OBN
+#     receivers, from Load layers > New ascii layers;
+#   - any number of GPKG/OGR layers, from Load layers > Input GPKG layers,
+#     each with a user-given name.
 #
-# Layers are data-driven: every entry in LAYER_DEFS gets its own
-# Load layers/View/Preferences menu entries, styling and persisted settings.
-# To add a new point layer, add one entry there -- nothing else.
+# The fixed layers are data-driven: every entry in LAYER_DEFS gets its own
+# Load layers/Preferences menu entries, styling and persisted settings.
+# To add a new ascii point layer, add one entry there -- nothing else.
 # ---------------------------------------------------------------------------
 
 APP_NAME = "PRM analysis"
@@ -99,8 +95,6 @@ GPKG_FILTER = ("GeoPackage (*.gpkg);;"
 #   formats -- where it can be loaded from: 'txt' (Load layers > New ascii
 #              layers); GPKG goes through Input GPKG layers (any layer)
 #   group  -- a separator is put between groups in the Load layers menus
-#   in_prefs -- False: not listed in Preferences > Layer Preferences (its
-#              style is still editable from the Layer Order)
 #   txt_columns -- optional: fixed column layout of a header-less ascii
 #              file, as (name, type) pairs in file order -- first two
 #              must be x, y. Without it the .txt must have a header row.
@@ -109,12 +103,6 @@ GPKG_FILTER = ("GeoPackage (*.gpkg);;"
 #   txt_datetime -- optional: (year, julian day, hour, min, sec) column
 #              names used to add a computed 'data_hora' attribute.
 LAYER_DEFS = {
-    'nodes': dict(title='Nodes', icon=':/icons/nodes.png', shape='circle',
-                  color='#0000ff', size=3, opacity=1.0,
-                  formats=('txt',), group='base', in_prefs=False),
-    'obstacles': dict(title='Obstacles', icon=':/icons/polygon.png',
-                      shape='triangle', color='#ff0000', size=4, opacity=1.0,
-                      formats=('txt',), group='base', in_prefs=False),
     # coord.txt: x y z ANO DIA(juliano) HORA MIN SEG -- no header
     'prm_receivers': dict(title='PRM receivers', icon=':/icons/nodes.png',
                           shape='square', color='#00a000', size=3,
@@ -133,9 +121,8 @@ LAYER_DEFS = {
 
 HELP_HTML = """
 <h2>PRM analysis 1.0 -- Manual rapido</h2>
-<p>Este e um template minimo, derivado do app OBN Design, com o mapa e as
-camadas de pontos <b>Nodes</b>, <b>Obstacles (obstrucoes)</b>, <b>PRM
-receivers</b> e <b>OBN receivers</b>.</p>
+<p>Visualizador de mapa derivado do app OBN Design: <b>PRM receivers</b> e
+<b>OBN receivers</b> (ascii) e quantas camadas GPKG forem necessarias.</p>
 <p><b>Load layers > Input GPKG layers...</b> (Ctrl+S) -- carrega quantas camadas
 quiser (GeoPackage, shapefile ou qualquer formato que o OGR leia; pontos,
 linhas ou poligonos; varios arquivos de uma vez). Para cada camada o
@@ -144,16 +131,14 @@ camada entra no topo do Layer Order e pode ser renomeada depois (botao
 direito &gt; Renomear camada). Nome e estilo ficam lembrados para a
 proxima vez que o mesmo arquivo for carregado.</p>
 <p><b>Load layers > New ascii layers</b> (arquivo .txt delimitado por
-espacos/tabs) -- carrega Nodes, Obstacles, PRM e OBN receivers. <b>PRM receivers</b> e <b>OBN receivers</b> ficam em
-New ascii layers. Formato esperado do .txt:</p>
+espacos/tabs) -- carrega <b>PRM receivers</b> e <b>OBN receivers</b>.
+Formato esperado do .txt:</p>
 <ul>
-<li><b>nodes.txt</b>, <b>OBN receivers</b>: colunas <code>x y s l</code>
-(X, Y, station, line).</li>
+<li><b>OBN receivers</b>: com cabecalho, colunas <code>x y s l</code>
+(X, Y, station, line) -- ver <code>nodes.txt</code>.</li>
 <li><b>PRM receivers</b> (coord.txt, sem cabecalho): colunas <code>x y z ANO
 DIA HORA MIN SEG</code> (DIA = dia juliano). O Info mostra tambem a
 <code>data_hora</code> calculada.</li>
-<li><b>obstacles.txt</b>: colunas <code>x y name</code> (X, Y, e um nome/
-identificador opcional).</li>
 </ul>
 <p><b>File</b> -- <b>Work Directory</b> (pasta inicial dos dialogos "Open
 file"), <b>Set Project CRS</b> (CRS do mapa e das coordenadas dos .txt),
@@ -416,8 +401,6 @@ class MainWindow(QMainWindow):
                             self.colorDialog)
         stylesMenu = prefMenu.addMenu('Layer Preferences')
         for key, d in LAYER_DEFS.items():
-            if not d.get('in_prefs', True):
-                continue
             self._addMenuAction(stylesMenu, '%s...' % d['title'],
                                 lambda _=False, k=key: self.editLayerStyle(k),
                                 tip='Symbol, color, size and opacity of %s' % d['title'])
@@ -526,7 +509,7 @@ class MainWindow(QMainWindow):
                 return
         elif fmt == 'txt':
             # header row with (at least) x, y columns; any other column
-            # (s/l for nodes, name for obstacles, ...) is auto-detected and
+            # (s/l for OBN receivers, ...) is auto-detected and
             # kept as an attribute, readable with the Info tool.
             url = QUrl.fromLocalFile(path)
             query = QUrlQuery()
@@ -1330,7 +1313,7 @@ class MainWindow(QMainWindow):
     def showAbout(self):
         QMessageBox.about(self, "About",
             "%s %s\n\n"
-            "Map viewer for PRM/OBN receivers, nodes and obstacles, "
+            "Map viewer for PRM/OBN receivers and GPKG layers, "
             "derived from the OBN Design app." % (APP_NAME, APP_VERSION))
 
     # ------------------------------------------------------------------
