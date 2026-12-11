@@ -99,6 +99,8 @@ GPKG_FILTER = ("GeoPackage (*.gpkg);;"
 #   formats -- where it can be loaded from: 'txt' (Load layers > New ascii
 #              layers); GPKG goes through Input GPKG layers (any layer)
 #   group  -- a separator is put between groups in the Load layers menus
+#   in_prefs -- False: not listed in Preferences > Layer Preferences (its
+#              style is still editable from the Layer Order)
 #   txt_columns -- optional: fixed column layout of a header-less ascii
 #              file, as (name, type) pairs in file order -- first two
 #              must be x, y. Without it the .txt must have a header row.
@@ -109,10 +111,10 @@ GPKG_FILTER = ("GeoPackage (*.gpkg);;"
 LAYER_DEFS = {
     'nodes': dict(title='Nodes', icon=':/icons/nodes.png', shape='circle',
                   color='#0000ff', size=3, opacity=1.0,
-                  formats=('txt',), group='base'),
+                  formats=('txt',), group='base', in_prefs=False),
     'obstacles': dict(title='Obstacles', icon=':/icons/polygon.png',
                       shape='triangle', color='#ff0000', size=4, opacity=1.0,
-                      formats=('txt',), group='base'),
+                      formats=('txt',), group='base', in_prefs=False),
     # coord.txt: x y z ANO DIA(juliano) HORA MIN SEG -- no header
     'prm_receivers': dict(title='PRM receivers', icon=':/icons/nodes.png',
                           shape='square', color='#00a000', size=3,
@@ -414,6 +416,8 @@ class MainWindow(QMainWindow):
                             self.colorDialog)
         stylesMenu = prefMenu.addMenu('Layer Preferences')
         for key, d in LAYER_DEFS.items():
+            if not d.get('in_prefs', True):
+                continue
             self._addMenuAction(stylesMenu, '%s...' % d['title'],
                                 lambda _=False, k=key: self.editLayerStyle(k),
                                 tip='Symbol, color, size and opacity of %s' % d['title'])
