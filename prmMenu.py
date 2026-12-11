@@ -462,9 +462,11 @@ class MainWindow(QMainWindow):
         btn = self.toolbar.widgetForAction(self.connect_action)
         btn.setMenu(self.connectModeMenu)
         btn.setPopupMode(QToolButton.MenuButtonPopup)
-        btn.setContextMenuPolicy(Qt.CustomContextMenu)
-        btn.customContextMenuRequested.connect(
-            lambda pos: self.connectModeMenu.exec_(btn.mapToGlobal(pos)))
+        # Right-click on the toolbar: over Connect opens its mode menu,
+        # anywhere else does nothing (no Qt "Map Tools" show/hide popup --
+        # see also createPopupMenu below)
+        self.toolbar.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.toolbar.customContextMenuRequested.connect(self._toolbarContextMenu)
         self.setConnectMode('distance', activate=False)
 
         # Snapshot shortcuts (same as nodesqc): save the map as shown to
@@ -1136,6 +1138,15 @@ class MainWindow(QMainWindow):
 
     def zoomOut(self):
         self.map_canvas.zoomOut()
+
+    def _toolbarContextMenu(self, pos):
+        if self.toolbar.actionAt(pos) is self.connect_action:
+            self.connectModeMenu.exec_(self.toolbar.mapToGlobal(pos))
+
+    def createPopupMenu(self):
+        """No QMainWindow right-click popup ("Map Tools" toolbar toggle) on
+        the menu bar or toolbar."""
+        return None
 
     def setConnectMode(self, mode, activate=True):
         """Connect: 'distance' (distance/azimuth) or 'area' (polygon)."""
