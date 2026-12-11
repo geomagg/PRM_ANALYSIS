@@ -64,6 +64,7 @@ DEFAULT_CRS = "EPSG:31983"
 # Institution logo drawn in the bottom-left corner of the map canvas (same
 # idea as the PRIO logo in nodesqc); compiled into icons.py from coppe.png.
 LOGO_RESOURCE = ":/icons/coppe.png"
+TOOLBAR_ICON_SIZE = 36   # px (Qt default here was 25)
 LOGO_HEIGHT = 44
 
 # Marker shapes offered in Layer Preferences: (QGIS name, label).
@@ -414,6 +415,7 @@ class MainWindow(QMainWindow):
         # checkable and mutually exclusive; Full Zoom / Zoom Out are
         # one-shot commands and don't change the active tool.
         self.toolbar = self.addToolBar("Map Tools")
+        self.toolbar.setIconSize(QSize(TOOLBAR_ICON_SIZE, TOOLBAR_ICON_SIZE))
         self.toolGroup = QActionGroup(self)
         self.toolGroup.setExclusive(True)
 
@@ -476,8 +478,18 @@ class MainWindow(QMainWindow):
         menu.addAction(act)
         return act
 
+    @staticmethod
+    def _toolbarIcon(name):
+        """Toolbar icon at TOOLBAR_ICON_SIZE: Qt never enlarges a QIcon past
+        its source pixmap, so the small (24 px) PNGs are scaled up here."""
+        pm = QPixmap(":/icons/" + name)
+        if pm.isNull():
+            return QIcon()
+        return QIcon(pm.scaled(TOOLBAR_ICON_SIZE, TOOLBAR_ICON_SIZE,
+                               Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
     def _addToolAction(self, icon, text, shortcut, tip, tool=None, slot=None):
-        act = QAction(QIcon(":/icons/" + icon), text, self)
+        act = QAction(self._toolbarIcon(icon), text, self)
         act.setShortcut(shortcut)
         act.setStatusTip(tip)
         if tool is not None:
