@@ -106,9 +106,11 @@ Dois botoes no fim da barra de ferramentas:
 ## Persistencia
 
 Um pequeno arquivo `template_params.json` (criado ao lado de `prmMenu.py`
-na primeira vez que algo e alterado em Preferences/View) guarda a pasta de
-entrada/saida, cores/tamanhos das camadas e quais camadas ficam marcadas em
-**View** -- para que a janela reabra do jeito que foi deixada. E seguro
+na primeira vez que algo e alterado) guarda a Work Directory, o CRS, os
+estilos das camadas, a ordem do Layer Order e a posicao/visibilidade das
+caixas -- para que a janela reabra do jeito que foi deixada. Cada camada e
+ligada/desligada no checkbox do **Layer Order** (o menu View so cuida da
+barra de status e das caixas). E seguro
 apagar esse arquivo a qualquer momento; o app volta aos padroes.
 
 Pelo menu **File** da para guardar essas mesmas configuracoes (pasta de

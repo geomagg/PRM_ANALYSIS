@@ -161,8 +161,9 @@ recarregadas pelo menu Load layers) e <b>Show Project Info</b>. Se a Work
 Directory tiver um <code>prm_project.json</code>, ele e aberto
 automaticamente quando o programa inicia (e oferecido ao trocar de Work
 Directory).</p>
-<p><b>View</b> -- mostra/esconde cada camada carregada, a barra de status, o
-painel <b>Layer Order</b> e a <b>Legend</b>; <b>Reset panel positions</b>
+<p><b>View</b> -- mostra/esconde a barra de status, o painel <b>Layer
+Order</b> e a <b>Legend</b> (cada camada e ligada/desligada no checkbox do
+Layer Order); <b>Reset panel positions</b>
 devolve os dois aos cantos.</p>
 <p><b>LAYER ORDER</b> (caixa sobre o mapa) -- arraste pelo titulo para
 mover, pelo canto inferior direito para esticar. Checkbox liga/desliga a
@@ -206,7 +207,8 @@ class MainWindow(QMainWindow):
         self.styles = {key: dict(color=QColor(d['color']), size=d['size'],
                                  opacity=d['opacity'], shape=d['shape'])
                        for key, d in LAYER_DEFS.items()}
-        self.viewActions = {}  # key -> checkable "View <layer>" QAction
+        # key -> visible on the map (toggled in the LAYER ORDER panel)
+        self.layerVisible = {}
 
         # layers added with Input GPKG layers: key 'gpkg_<n>' -> dict(title
         # (the nickname), geom 'point'/'line'/'polygon', source, file,
@@ -391,14 +393,6 @@ class MainWindow(QMainWindow):
         self.viewStatAct.triggered.connect(self.toggleStatusbar)
         viewMenu.addAction(self.viewStatAct)
         self.statusbar.setVisible(self.viewStatusbar)
-
-        for key, d in LAYER_DEFS.items():
-            act = QAction('View %s layer' % d['title'], self,
-                          checkable=True)
-            act.triggered.connect(
-                lambda checked, k=key: self.toggleLayer(k, checked))
-            viewMenu.addAction(act)
-            self.viewActions[key] = act
 
         viewMenu.addSeparator()
         self.actLayerOrder = QAction('Layer Order panel', self, checkable=True)
@@ -678,6 +672,7 @@ class MainWindow(QMainWindow):
         if layer is not None:
             self.project.removeMapLayer(layer.id())
         self._setVisible(key, False)
+        self.layerVisible.pop(key, None)
         if key in self.dynDefs:          # GPKG layers exist only while loaded
             del self.dynDefs[key]
             self.styles.pop(key, None)
@@ -753,7 +748,7 @@ class MainWindow(QMainWindow):
                 QgsWkbTypes.LineGeometry: 'line'}.get(layer.geometryType(), 'polygon')
         title = self._uniqueTitle(name)
         self.dynDefs[key] = dict(title=title, geom=kind, source=uri, file=path,
-                                 visible=True)
+                                 )
         color = GPKG_COLORS[(self._gpkgCounter - 1) % len(GPKG_COLORS)]
         st = dict(color=QColor(color), size=2.0, opacity=1.0, shape='circle',
                   width=0.6, fill=False)
@@ -772,6 +767,7 @@ class MainWindow(QMainWindow):
         self.project.addMapLayer(layer, False)
         self.layers[key] = layer
         self.layerOrder.insert(0, key)
+        self._setVisible(key, True)
         self._applyStyle(key)
         self._rememberGpkg(key)
         return key
@@ -896,17 +892,10 @@ class MainWindow(QMainWindow):
         return self._def(key).get('geom', 'point')
 
     def _isVisible(self, key):
-        act = self.viewActions.get(key)
-        if act is not None:
-            return act.isChecked()
-        return bool(self.dynDefs.get(key, {}).get('visible'))
+        return self.layerVisible.get(key, False)
 
     def _setVisible(self, key, visible):
-        act = self.viewActions.get(key)
-        if act is not None:
-            act.setChecked(bool(visible))
-        elif key in self.dynDefs:
-            self.dynDefs[key]['visible'] = bool(visible)
+        self.layerVisible[key] = bool(visible)
 
     def _symbolPixmap(self, key, size=16):
         """Preview of the layer's current marker (with its opacity)."""
@@ -1117,14 +1106,6 @@ class MainWindow(QMainWindow):
                 self._placePanel(self.legend, 'legend',
                                  lambda w: QPoint(self.map_canvas.width() - w.width() - 10, 10))
         return QMainWindow.eventFilter(self, obj, event)
-
-    def toggleLayer(self, key, checked):
-        if checked and key not in self.layers:
-            QMessageBox.information(self, "Layers", "%s layer NOT loaded"
-                                    % LAYER_DEFS[key]['title'])
-            self.viewActions[key].setChecked(False)
-            return
-        self.refreshCanvas()
 
     # ------------------------------------------------------------------
     # Map tools
@@ -1376,12 +1357,11 @@ class MainWindow(QMainWindow):
         }
         for key in LAYER_DEFS:
             st = self.styles[key]
-            act = self.viewActions.get(key)
             params[key + '_color'] = st['color'].name()
             params[key + '_size'] = st['size']
             params[key + '_opacity'] = st['opacity']
             params[key + '_shape'] = st['shape']
-            params['view_%s_layer' % key] = bool(act and act.isChecked())
+            params['view_%s_layer' % key] = self._isVisible(key)
         return params
 
     def _applyParams(self, params):
@@ -1604,7 +1584,7 @@ class MainWindow(QMainWindow):
                         % (d['title'], d['geom'], os.path.basename(d['file']),
                            st['color'].name(), layer.featureCount(),
                            layer.crs().authid(),
-                           "visible" if d['visible'] else "hidden"))
+                           "visible" if self._isVisible(key) else "hidden"))
         lines.append("<br>".join(rows) + "</p>")
         lines.append("<p>Layer order (topo primeiro): %s</p>" % " &gt; ".join(
             self._title(k) for k in self.layerOrder))
