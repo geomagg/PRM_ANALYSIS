@@ -1,9 +1,9 @@
 import os
 import json
-import math
 import datetime
 
 from PyQt5.QtWidgets import (QMainWindow, QAction, QActionGroup, QMenu,
+                             QToolButton,
                              QVBoxLayout, QHBoxLayout, QLabel, QGridLayout,
                              QFileDialog, QFrame, QMessageBox, QColorDialog,
                              QDialog, QTextEdit, QPushButton, QListWidget,
@@ -15,14 +15,14 @@ from PyQt5.QtCore import (Qt, QUrl, QUrlQuery, QVariant, QSize, QPoint,
                           QRectF, QEvent, QTimer)
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom, QgsMapToolPan,
                       QgsProjectionSelectionDialog)
-from qgis.core import (QgsProject, QgsVectorLayer, QgsDistanceArea,
+from qgis.core import (QgsProject, QgsVectorLayer,
                        QgsMarkerSymbol, QgsSingleSymbolRenderer,
                        QgsCoordinateReferenceSystem, QgsField, QgsFeature,
                        QgsGeometry, QgsPointXY, QgsSymbolLayerUtils,
                        QgsLineSymbol, QgsFillSymbol, QgsProviderRegistry,
                        QgsMapLayerType, QgsWkbTypes)
 
-from map_tool import ConnectTool, infoTool
+from map_tool import MeasureTool, infoTool
 from map_panels import MovablePanel, DraggableLegend, clamp_to_parent
 import snapshots
 import icons  # noqa: F401 -- registers the ":/icons/..." Qt resources
@@ -166,7 +166,13 @@ canto; o x fecha (reabrir em View &gt; Legend).</p>
 (cor, tamanho e opacidade de cada camada).</p>
 <p>Barra de ferramentas: <b>Pan</b>, <b>Zoom In</b>, <b>Full Zoom</b>,
 <b>Zoom Out</b>, <b>Info</b> (clique num ponto para ver seus atributos) e
-<b>Connect</b> (clique em dois pontos para medir distancia/azimute),
+<b>Connect</b> (Ctrl+6) -- dois modos, escolhidos na setinha ao lado do
+icone ou com o botao direito sobre ele: <b>distancia/azimute</b> (clique os
+pontos; a medida aparece ao vivo, com total acumulado; direito ou duplo
+clique termina) e <b>area de poligono</b> (clique os vertices; area e
+perimetro ao vivo; direito ou duplo clique fecha). Esc apaga, Backspace
+desfaz o ultimo ponto, o cursor gruda em pontos proximos (segure Ctrl para
+desligar),
 <b>Snapshot</b> (Ctrl+7: salva o mapa como esta na tela, com Layer Order e
 legenda, em PNG na pasta <code>SNAPSHOTS</code> da Work Directory) e
 <b>Snapshots</b> (Ctrl+8: ver, reordenar, comparar 2 ou mais -- alternar ou
@@ -422,8 +428,7 @@ class MainWindow(QMainWindow):
         self.tool_pan_tool = QgsMapToolPan(self.map_canvas)
         self.tool_zoomin = QgsMapToolZoom(self.map_canvas, False)
         self.tool_info = infoTool(self.map_canvas)
-        self.tool_connect = ConnectTool(self.map_canvas)
-        self.tool_connect.line_complete.connect(self.connect_complete)
+        self.tool_connect = MeasureTool(self.map_canvas, self)
 
         self.actionPan = self._addToolAction(
             "pan.png", 'Pan', "Ctrl+1", 'Pan mode', tool=self.tool_pan_tool)
@@ -441,9 +446,26 @@ class MainWindow(QMainWindow):
             'Info mode -- click a point to see its attributes',
             tool=self.tool_info)
         self.connect_action = self._addToolAction(
-            "distance.png", 'Connect', "Ctrl+6",
-            'Click two points to measure distance/azimuth',
-            tool=self.tool_connect)
+            "distance.png", 'Connect', "Ctrl+6", '', tool=self.tool_connect)
+        # Connect mode (as in nodesqc): distance/azimuth or polygon area,
+        # chosen in the little arrow next to the icon or by right-clicking it
+        self.connectModeMenu = QMenu(self)
+        modeGroup = QActionGroup(self.connectModeMenu)
+        self.connectModeActs = {}
+        for mode, label in (('distance', 'Medir distancia / azimute'),
+                            ('area', 'Medir area de poligono')):
+            a = self.connectModeMenu.addAction(label)
+            a.setCheckable(True)
+            modeGroup.addAction(a)
+            a.triggered.connect(lambda _=False, m=mode: self.setConnectMode(m))
+            self.connectModeActs[mode] = a
+        btn = self.toolbar.widgetForAction(self.connect_action)
+        btn.setMenu(self.connectModeMenu)
+        btn.setPopupMode(QToolButton.MenuButtonPopup)
+        btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        btn.customContextMenuRequested.connect(
+            lambda pos: self.connectModeMenu.exec_(btn.mapToGlobal(pos)))
+        self.setConnectMode('distance', activate=False)
 
         # Snapshot shortcuts (same as nodesqc): save the map as shown to
         # <Work Directory>/SNAPSHOTS, and browse/compare/rename/delete them
@@ -1115,12 +1137,25 @@ class MainWindow(QMainWindow):
     def zoomOut(self):
         self.map_canvas.zoomOut()
 
-    def connect_complete(self, pt1, pt2):
-        distance = QgsDistanceArea().measureLine([pt1, pt2]) / 1000
-        angle = math.degrees(math.atan2(pt2.x() - pt1.x(), pt2.y() - pt1.y()))
-        angle %= 360
-        QMessageBox.information(self, "Distance and Azimuth",
-            "Distance = %.3f km\nAzimuth = %.1f degrees" % (distance, angle))
+    def setConnectMode(self, mode, activate=True):
+        """Connect: 'distance' (distance/azimuth) or 'area' (polygon)."""
+        self.tool_connect.setMode(mode)
+        for m, a in self.connectModeActs.items():
+            a.setChecked(m == mode)
+        if mode == 'area':
+            tip = ('Medir AREA: clique os vertices; direito/duplo clique fecha o '
+                   'poligono, Esc apaga. Setinha/botao direito no icone troca o modo.')
+            self.connect_action.setText('Connect (area)')
+        else:
+            tip = ('Medir DISTANCIA/azimute: clique os pontos; direito termina, Esc '
+                   'apaga, Ctrl desliga o ima. Setinha/botao direito no icone troca o modo.')
+            self.connect_action.setText('Connect (distancia)')
+        self.connect_action.setStatusTip(tip)
+        self.connect_action.setToolTip(tip)
+        if activate:
+            self.connect_action.setChecked(True)
+            self.map_canvas.setMapTool(self.tool_connect)
+            self.statusbar.showMessage(tip, 6000)
 
     def showXY(self, p):
         """ SLOT. Show coordinates, rounded to 1 decimal place """

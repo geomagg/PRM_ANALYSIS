@@ -85,6 +85,23 @@ pelo **Input GPKG layers**.
   as demais configuracoes (e no projeto, se houver um aberto).
 - O codigo dos paineis fica em `map_panels.py`.
 
+## Connect: distancia e area (mesmo esquema do nodesqc)
+
+O botao **Connect** (Ctrl+6) tem dois modos, escolhidos na setinha ao lado
+do icone ou com o botao direito sobre ele:
+
+- **Medir distancia / azimute** -- clique os pontos; a distancia e o
+  azimute do trecho aparecem ao vivo ao lado do cursor, com o total
+  acumulado quando ha varios pontos.
+- **Medir area de poligono** -- clique os vertices; area (m2 / ha / km2) e
+  perimetro aparecem ao vivo, com o poligono desenhado.
+
+Botao direito ou duplo clique termina/fecha (a medida fica no mapa ate o
+proximo clique); **Esc** apaga; **Backspace** desfaz o ultimo ponto. O
+cursor gruda (ima) em pontos de camadas visiveis a menos de 12 px -- segure
+**Ctrl** para desligar. Os resultados tambem vao para a barra de status.
+A ferramenta e a `MeasureTool` em `map_tool.py`.
+
 ## Snapshots (mesmo esquema do nodesqc)
 
 Dois botoes no fim da barra de ferramentas:

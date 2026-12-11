@@ -2,10 +2,299 @@ import math
 
 from PyQt5.QtCore import pyqtSignal, Qt
 from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import QMessageBox
+from PyQt5.QtWidgets import QMessageBox, QLabel
 from qgis.core import (QgsGeometry, QgsPointXY, QgsRectangle, QgsWkbTypes,
-                       QgsFeatureRequest, QgsSpatialIndex)
-from qgis.gui import QgsMapToolEmitPoint, QgsMapToolIdentify, QgsRubberBand
+                       QgsFeatureRequest, QgsSpatialIndex, QgsDistanceArea,
+                       QgsProject, QgsVectorLayer)
+from qgis.gui import (QgsMapTool, QgsMapToolEmitPoint, QgsMapToolIdentify,
+                      QgsRubberBand, QgsVertexMarker)
+
+
+class MeasureTool(QgsMapTool):
+    """ Toolbar "Connect" (ported from nodesqc), two modes (setMode):
+
+    'distance' -- left click adds a point; a dashed rubber line follows the
+        cursor with the segment length and azimuth next to it; several
+        clicks = polyline with the running total.
+    'area' -- left click adds a polygon vertex; area and perimeter of the
+        polygon (closed back to the first vertex) are shown live.
+
+    Right click or double click finishes (the result stays drawn until the
+    next click starts a new one); Esc clears; Backspace undoes the last
+    point. Snap: within 12 px of a point of a visible point layer the
+    cursor sticks to it (blue square) -- hold Ctrl to disable. The mouse
+    wheel keeps zooming while measuring. Results also go to the status bar.
+    """
+    SNAP_PX = 12
+
+    def __init__(self, canvas, owner=None):
+        QgsMapTool.__init__(self, canvas)
+        self.canvas = canvas
+        self.owner = owner
+        self.points = []
+        self.finished = False
+        self.mode = 'distance'
+        self.band = QgsRubberBand(canvas, QgsWkbTypes.LineGeometry)
+        self.band.setColor(QColor(230, 0, 0))
+        self.band.setWidth(3)
+        self.poly = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
+        self.poly.setColor(QColor(230, 0, 0, 200))
+        self.poly.setFillColor(QColor(230, 0, 0, 45))
+        self.poly.setWidth(2)
+        self.temp = QgsRubberBand(canvas, QgsWkbTypes.LineGeometry)
+        self.temp.setColor(QColor(230, 0, 0, 200))
+        self.temp.setWidth(2)
+        self.temp.setLineStyle(Qt.DashLine)
+        self.markers = []
+        self.snapMarker = QgsVertexMarker(canvas)
+        self.snapMarker.setIconType(QgsVertexMarker.ICON_BOX)
+        self.snapMarker.setColor(QColor(0, 90, 230))
+        self.snapMarker.setIconSize(14)
+        self.snapMarker.setPenWidth(2)
+        self.snapMarker.hide()
+        self.label = QLabel(canvas)
+        self.label.setStyleSheet(
+            "QLabel { background: rgba(255,255,255,235); color: #111;"
+            " border: 1px solid #c00; border-radius: 3px; padding: 3px 6px;"
+            " font-weight: bold; }")
+        self.label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.label.hide()
+        self.setCursor(Qt.CrossCursor)
+
+    # ---------- geometry ----------
+    def _geographic(self):
+        crs = self.canvas.mapSettings().destinationCrs()
+        if not crs.isGeographic():
+            return None
+        da = QgsDistanceArea()
+        da.setSourceCrs(crs, QgsProject.instance().transformContext())
+        da.setEllipsoid('WGS84')
+        return da
+
+    def _distance(self, p1, p2):
+        da = self._geographic()
+        if da is not None:
+            return da.measureLine([p1, p2])
+        return math.hypot(p2.x() - p1.x(), p2.y() - p1.y())
+
+    @staticmethod
+    def _azimuth(p1, p2):
+        return math.degrees(math.atan2(p2.x() - p1.x(), p2.y() - p1.y())) % 360.0
+
+    @staticmethod
+    def _fmt(d):
+        return ("%.1f m" % d) if d < 10000 else ("%.3f km" % (d / 1000.0))
+
+    def _length(self, pts):
+        return sum(self._distance(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+
+    def _area(self, pts):
+        """(area m2, perimeter m) of the polygon closed back to pts[0]."""
+        ring = pts + pts[:1]
+        if len(pts) < 3:
+            return 0.0, self._length(ring)
+        da = self._geographic()
+        if da is not None:
+            g = QgsGeometry.fromPolygonXY([ring])
+            return da.measureArea(g), da.measurePerimeter(g)
+        a2 = sum(ring[i].x() * ring[i + 1].y() - ring[i + 1].x() * ring[i].y()
+                 for i in range(len(ring) - 1))
+        return abs(a2) / 2.0, self._length(ring)
+
+    @staticmethod
+    def _fmtArea(a):
+        if a >= 1.0e6:
+            return "%.3f km\u00b2 (%.1f ha)" % (a / 1.0e6, a / 1.0e4)
+        if a >= 1.0e4:
+            return "%.2f ha (%.0f m\u00b2)" % (a / 1.0e4, a)
+        return "%.1f m\u00b2" % a
+
+    def _areaText(self, pts):
+        a, per = self._area(pts)
+        return "Area %s\nPerimetro %s  (%d vertices)" % (self._fmtArea(a), self._fmt(per), len(pts))
+
+    def setMode(self, mode):
+        self.reset()
+        self.mode = 'area' if mode == 'area' else 'distance'
+
+    # ---------- snap ----------
+    def _snap(self, event):
+        pt = self.toMapCoordinates(event.pos())
+        if event.modifiers() & Qt.ControlModifier:
+            self.snapMarker.hide()
+            return pt
+        tol = self.SNAP_PX * self.canvas.mapUnitsPerPixel()
+        rect = QgsRectangle(pt.x() - tol, pt.y() - tol, pt.x() + tol, pt.y() + tol)
+        dest = self.canvas.mapSettings().destinationCrs()
+        best, bestd = None, None
+        for lyr in self.canvas.layers():
+            if (not isinstance(lyr, QgsVectorLayer)
+                    or lyr.geometryType() != QgsWkbTypes.PointGeometry
+                    or lyr.crs() != dest):
+                continue
+            req = QgsFeatureRequest().setFilterRect(rect).setNoAttributes().setLimit(200)
+            for f in lyr.getFeatures(req):
+                g = f.geometry()
+                if g is None or g.isEmpty():
+                    continue
+                q = g.asMultiPoint()[0] if g.isMultipart() else g.asPoint()
+                d = math.hypot(q.x() - pt.x(), q.y() - pt.y())
+                if d <= tol and (bestd is None or d < bestd):
+                    best, bestd = QgsPointXY(q), d
+        if best is not None:
+            self.snapMarker.setCenter(best)
+            self.snapMarker.show()
+            return best
+        self.snapMarker.hide()
+        return pt
+
+    # ---------- drawing ----------
+    def _showLabel(self, text, pos):
+        self.label.setText(text)
+        self.label.adjustSize()
+        x, y = pos.x() + 16, pos.y() + 16
+        if x + self.label.width() > self.canvas.width():
+            x = pos.x() - self.label.width() - 10
+        if y + self.label.height() > self.canvas.height():
+            y = pos.y() - self.label.height() - 10
+        self.label.move(max(0, x), max(0, y))
+        self.label.show()
+        self.label.raise_()
+
+    def _status(self, msg):
+        if self.owner is not None:
+            self.owner.statusBar().showMessage(msg)
+
+    def _redrawPoly(self, extra=None):
+        self.poly.reset(QgsWkbTypes.PolygonGeometry)
+        pts = self.points + ([extra] if extra is not None else [])
+        for i, q in enumerate(pts):
+            self.poly.addPoint(q, i == len(pts) - 1)
+
+    def _addMarker(self, pt):
+        m = QgsVertexMarker(self.canvas)
+        m.setCenter(pt)
+        m.setColor(QColor(230, 0, 0))
+        m.setIconType(QgsVertexMarker.ICON_CIRCLE)
+        m.setIconSize(10)
+        m.setPenWidth(2)
+        self.markers.append(m)
+
+    def reset(self):
+        self.points = []
+        self.finished = False
+        self.band.reset(QgsWkbTypes.LineGeometry)
+        self.temp.reset(QgsWkbTypes.LineGeometry)
+        self.poly.reset(QgsWkbTypes.PolygonGeometry)
+        for m in self.markers:
+            self.canvas.scene().removeItem(m)
+        self.markers = []
+        self.label.hide()
+        self.snapMarker.hide()
+
+    def _finish(self):
+        self.temp.reset(QgsWkbTypes.LineGeometry)
+        if self.mode == 'area':
+            if len(self.points) < 3:
+                self.reset()
+                self._status("Area: sao precisos pelo menos 3 pontos")
+                return
+            self.finished = True
+            self._redrawPoly()
+            txt = self._areaText(self.points)
+            self._status(txt.replace("\n", "  |  ") + "   -- clique para novo poligono, Esc apaga")
+            cx = sum(q.x() for q in self.points) / len(self.points)
+            cy = sum(q.y() for q in self.points) / len(self.points)
+            self._showLabel(txt, self.toCanvasCoordinates(QgsPointXY(cx, cy)))
+            return
+        if len(self.points) < 2:
+            self.reset()
+            return
+        self.finished = True
+        p1, p2 = self.points[-2], self.points[-1]
+        msg = "Ultimo trecho %s  Az %.1f\u00b0" % (self._fmt(self._distance(p1, p2)),
+                                                 self._azimuth(p1, p2))
+        if len(self.points) > 2:
+            msg += "  |  Total %s (%d pontos)" % (self._fmt(self._length(self.points)),
+                                                 len(self.points))
+        self._status(msg + "   -- clique para nova medida, Esc apaga")
+        self._showLabel(msg.replace("  |  ", "\n"), self.toCanvasCoordinates(p2))
+
+    # ---------- events ----------
+    def canvasReleaseEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self._finish()
+            return
+        if event.button() != Qt.LeftButton:
+            return
+        pt = self._snap(event)
+        if self.finished:
+            self.reset()
+        if self.points and self._distance(self.points[-1], pt) == 0:
+            return
+        self.points.append(pt)
+        if self.mode == 'area':
+            self._redrawPoly()
+        else:
+            self.band.addPoint(pt, True)
+        self._addMarker(pt)
+        if len(self.points) == 1:
+            if self.mode == 'area':
+                self._status("Area: clique os vertices do poligono (direito/duplo clique "
+                             "fecha, Esc apaga, Backspace desfaz, Ctrl desliga o ima)")
+            else:
+                self._status("Medida: clique o proximo ponto (direito/duplo clique "
+                             "termina, Esc apaga, Ctrl desliga o ima)")
+
+    def canvasDoubleClickEvent(self, event):
+        self._finish()
+
+    def canvasMoveEvent(self, event):
+        pt = self._snap(event)
+        if not self.points or self.finished:
+            return
+        if self.mode == 'area':
+            self._redrawPoly(pt)
+            if len(self.points) >= 2:
+                txt = self._areaText(self.points + [pt])
+            else:
+                txt = "%s  (mais 1 ponto para ter area)" % self._fmt(
+                    self._distance(self.points[-1], pt))
+        else:
+            self.temp.reset(QgsWkbTypes.LineGeometry)
+            self.temp.addPoint(self.points[-1], False)
+            self.temp.addPoint(pt, True)
+            p0 = self.points[-1]
+            txt = "%s   Az %.1f\u00b0" % (self._fmt(self._distance(p0, pt)),
+                                         self._azimuth(p0, pt))
+            if len(self.points) > 1:
+                txt += "\nTotal %s" % self._fmt(self._length(self.points + [pt]))
+        self._showLabel(txt, event.pos())
+        self._status(txt.replace("\n", "  |  "))
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.reset()
+            self._status("Medida apagada")
+        elif event.key() == Qt.Key_Backspace and self.points and not self.finished:
+            self.points.pop()
+            if self.mode == 'area':
+                self._redrawPoly()
+            else:
+                self.band.removeLastPoint()
+            self.canvas.scene().removeItem(self.markers.pop())
+            self.temp.reset(QgsWkbTypes.LineGeometry)
+            if not self.points:
+                self.label.hide()
+        else:
+            QgsMapTool.keyPressEvent(self, event)
+
+    def deactivate(self):
+        try:
+            self.reset()
+        except RuntimeError:
+            pass        # canvas already destroyed (window closing)
+        QgsMapTool.deactivate(self)
 
 
 class ConnectTool(QgsMapToolEmitPoint):
