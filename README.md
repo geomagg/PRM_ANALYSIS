@@ -13,12 +13,16 @@ snapshots e projetos.
 | `Map.py` | Cria a `QgsApplication`, instancia `MainWindow` e roda o loop do Qt |
 | `prmMenu.py` | Janela principal -- canvas do mapa, menus, toolbar, carregamento das camadas |
 | `snapshots.py` | Snapshots do mapa (PNG em `SNAPSHOTS/`) e o visualizador: ver, reordenar, comparar, renomear, apagar |
+| `seafloor.py` | Calculo da batimetria (portado do Fundo do Mar do nodesqc): interpolacao IDW, curvas de nivel por marching squares, gravacao do raster, paletas e escalas de cores |
+| `noise.py` | Modelagem de ruido (fonte na lamina d'agua gravada nos OBN receivers ou PRM receivers: broca, navio, banda larga, tonal); microssismo (swell + mar local; modos acusticos guiados, Scholte direta com acoplamento e^-gamma*h, Scholte por conversao e reverberacao vertical opcionais; padroes calibrados em Mero; `NOISE/MICROSSISMO/*.cseis`); direcao do ruido pela assimetria da correlacao cruzada entre pares de OBNs; tracos salvos em `NOISE/FONTE/*.cseis` (formato SeaSeis, + `.json` com os parametros) na Work Directory; beamforming focado (mapa de potencia em dB, `NOISE/BeamForming/beamforming_*.gpkg`, com aviso de aliasing e tempo estimado); leitura/gravacao de `.cseis`, correlacao de um OBN com os outros e plots no SeaView (`NOISE/PLOT`) |
+| `fmar.png` / `curves.png` / `gather.png` | Icones (do nodesqc) dos botoes Batimetria, Curvas de nivel e Plotar ruido |
 | `map_panels.py` | Caixas flutuantes sobre o mapa (Layer Order e Legenda): mover, esticar, fechar |
+| `vsg_plot.py` | Plotar VSG: indice dos VSGs de `NOISE/VSG/<arquivo>` por fonte virtual (cabecalho `vsg`), janela com o VSG (densidade/wiggle) e a imagem de dispersao D(f, c) por phase-shift stacking, com cortes f_n, alpha_w, c_Sch e aliasing sobrepostos |
 | `map_tool.py` | Ferramentas de mapa reutilizaveis: `ConnectTool` (distancia/azimute), `infoTool` (identificar feicao), `RectSelectTool`/`CircleSelectTool`/`PointPickTool`/`MoveSelectionTool` (prontas para quando o projeto precisar de selecao/edicao de pontos -- nao usadas no template ainda) |
 | `icons.py` / `icons.qrc` | Recursos Qt compilados (icones do menu/toolbar) -- `icons.qrc` e a fonte, `icons.py` e o resultado de `pyrcc5 icons.qrc -o icons.py` |
 | `coppe.png` | Logo COPPE/UFRJ desenhado no canto inferior esquerdo do mapa (compilado no `icons.py`; aparece tambem nos snapshots) |
 | `*.png` | Icones-fonte usados no `icons.qrc` (guardados para o caso de precisar recompilar `icons.py`) |
-| `nodes.txt` | Exemplo no formato `x y s l` (OBN receivers) |
+| `nodes.txt` | Exemplo no formato `ID X Y PROFUNDIDADE` (OBN receivers) |
 | `obstacles.txt` | Exemplo antigo (`x y name`), nao usado mais pelo menu |
 | `prm.spec` | Spec do PyInstaller, para empacotar como executavel standalone |
 
@@ -51,13 +55,18 @@ Carregadas pelo menu **Load layers** (mesma organizacao do nodesqc):
 
 Formatos dos .txt:
 
-- **OBN receivers**: com cabecalho, colunas `x y s l` (X, Y, station,
-  line) -- mesmo formato do app OBN Design original (ver `nodes.txt`).
-- **PRM receivers** (`coord.txt`, **sem cabecalho**): colunas
-  `x y z ANO DIA HORA MIN SEG`, com DIA = dia juliano. Vira uma camada em
-  memoria com esses campos e mais um `data_hora` calculado
-  (ex.: `2026 118 16 0 0` -> `2026-04-28 16:00:00`), visivel no **Info**.
-  O layout fica em `txt_columns`/`txt_datetime` no `LAYER_DEFS`.
+- **PRM receivers** e **OBN receivers** (**sem cabecalho**), mesmo
+  formato de 9 colunas: `ID X Y PROFUNDIDADE ANO DIA HORA MIN SEG`, com
+  DIA = dia juliano. No ID, os digitos 1-4 sao o numero da linha e os
+  digitos 6-9 o numero do node (ex.: `000100002` -> linha 1, node 2).
+  Vira uma camada em memoria com os campos
+  `id x y depth ano dia_juliano hora min seg line obn` e mais um
+  `data_hora` calculado (ex.: `2026 118 16 0 0` -> `2026-04-28 16:00:00`),
+  visivel no **Info**.
+- Formatos antigos continuam aceitos (linha a linha): `ID X Y PROFUNDIDADE`
+  (sem data) e `X Y Z ANO DIA HORA MIN SEG` (coord.txt antigo, sem ID);
+  os campos que faltam ficam vazios. Os layouts ficam em
+  `txt_layouts`/`txt_split`/`txt_datetime` no `LAYER_DEFS`.
 Qualquer coluna extra alem de X/Y e detectada automaticamente e fica
 disponivel como atributo (visivel com a ferramenta **Info** da toolbar).
 

@@ -18,6 +18,10 @@
         <file>shot.png</file>
         <file>zoomin.png</file>
         <file>zoomout.png</file>
+        <file>fmar.png</file>
+        <file>curves.png</file>
+        <file>gather.png</file>
+        <file>help_microssismo.png</file>
     </qresource>
 </RCC>
 

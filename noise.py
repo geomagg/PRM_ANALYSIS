@@ -1,0 +1,1295 @@
+"""Noise modelling and noise-direction estimation (numpy only, no QGIS).
+
+Modelling (simulate): a noise source somewhere in the water column (x, y,
+depth) emits a long signal -- drilling, ship/propeller, broadband or tonal
+-- recorded by every OBN with its travel-time delay r/c and 1/r spreading,
+optionally with the sea-surface reflection (ghost, reflection -1) and with
+independent local noise at each receiver (SNR).
+
+Direction (direction): ambient-noise interferometry. The cross-correlation
+C_ij(tau) = sum_t u_i(t) u_j(t + tau) of two receivers has its energy on the
+causal side (tau > 0) when the noise reaches i before j, and on the acausal
+side otherwise -- the AUTOcorrelation of a single trace is always symmetric,
+the asymmetry that points to the source is the one of the pair's
+cross-correlation. Asymmetry a_ij = (Ec - Ea) / (Ec + Ea), inside the window
+|tau| <= (distance i-j)/c + margin. a_ij > 0 means the source is on i's side,
+so a_ij * (unit vector j -> i) points towards it; summing those vectors over
+the neighbours of each node gives one arrow per node and the sum over all
+pairs the overall azimuth. The lag of each correlation peak (~ difference of
+travel times) gives, by grid search, the source position when it is close
+enough to the array.
+"""
+import json
+import math
+import os
+import re
+import struct
+
+import numpy as np
+
+NOISE_TYPES = {
+    'drilling': 'Broca de perfuracao (tons harmonicos + banda larga)',
+    'ship': 'Navio / helice (cavitacao modulada + harmonicos de pa)',
+    'broadband': 'Banda larga (ruido branco filtrado)',
+    'tonal': 'Gerador / bomba (tonal puro)',
+}
+
+
+# ---------------------------------------------------------------------------
+# Source signal
+# ---------------------------------------------------------------------------
+def _bandpass(x, fs, fmin, fmax, taper=0.15):
+    """Zero-phase band-pass by FFT mask with cosine tapers."""
+    n = len(x)
+    X = np.fft.rfft(x)
+    f = np.fft.rfftfreq(n, 1.0 / fs)
+    m = np.zeros_like(f)
+    lo2, hi2 = fmin * (1 - taper), fmax * (1 + taper)
+    m[(f >= fmin) & (f <= fmax)] = 1.0
+    r = (f >= lo2) & (f < fmin)
+    if fmin > lo2:
+        m[r] = 0.5 - 0.5 * np.cos(np.pi * (f[r] - lo2) / (fmin - lo2))
+    r = (f > fmax) & (f <= hi2)
+    if hi2 > fmax:
+        m[r] = 0.5 + 0.5 * np.cos(np.pi * (f[r] - fmax) / (hi2 - fmax))
+    return np.fft.irfft(X * m, n)
+
+
+def _pink(n, rng):
+    """1/f (pink) noise."""
+    X = np.fft.rfft(rng.standard_normal(n))
+    f = np.arange(len(X), dtype=float)
+    f[0] = 1.0
+    return np.fft.irfft(X / np.sqrt(f), n)
+
+
+def _harmonics(n, fs, f0, fmax, rng, wander=0.002, decay=0.5):
+    """Harmonic series k*f0 (k*f0 <= fmax) with slow random frequency
+    wander (machinery is never perfectly stable) and amplitude k^-decay."""
+    t = np.arange(n) / fs
+    out = np.zeros(n)
+    # slow random walk of the fundamental, relative units
+    drift = np.cumsum(rng.standard_normal(n)) * wander / math.sqrt(fs)
+    drift = _bandpass(drift, fs, 1e-3, 0.5) if n > 16 else drift
+    k = 1
+    while k * f0 <= fmax and k <= 200:
+        phase = 2 * np.pi * k * f0 * (t + np.cumsum(drift) / fs)
+        out += k ** -decay * np.sin(phase + rng.uniform(0, 2 * np.pi))
+        k += 1
+    return out
+
+
+def sourceSignal(kind, n, fs, fmin, fmax, f0, rng):
+    """Source time series (n samples, unit RMS) of the given noise kind."""
+    t = np.arange(n) / fs
+    if kind == 'drilling':
+        tones = _harmonics(n, fs, f0, fmax, rng)
+        bb = _bandpass(rng.standard_normal(n), fs, fmin, fmax)
+        # rotation: slight amplitude modulation at ~f0/4
+        am = 1.0 + 0.2 * np.sin(2 * np.pi * (f0 / 4.0) * t)
+        s = am * (tones / (tones.std() or 1) + 0.6 * bb / (bb.std() or 1))
+    elif kind == 'ship':
+        cav = _bandpass(_pink(n, rng), fs, fmin, fmax)
+        blade = 1.0 + 0.5 * np.sin(2 * np.pi * f0 * t)
+        tones = _harmonics(n, fs, f0, min(fmax, 12 * f0), rng)
+        s = blade * cav / (cav.std() or 1) + 0.5 * tones / (tones.std() or 1)
+    elif kind == 'tonal':
+        s = _harmonics(n, fs, f0, fmax, rng, wander=0.0005, decay=1.0)
+    else:
+        s = _bandpass(rng.standard_normal(n), fs, fmin, fmax)
+    s = _bandpass(s, fs, fmin, fmax)
+    return s / (s.std() or 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Modelling
+# ---------------------------------------------------------------------------
+def simulate(rx, ry, rz, src, kind='drilling', duration=120.0, fs=250.0,
+             c=1500.0, fmin=5.0, fmax=80.0, f0=8.0, snr_db=0.0, ghost=True,
+             seed=None, progress=None):
+    """ Traces (n_rec, nt) float32 recorded at receivers (rx, ry, rz;
+    rz = depth, positive down) from a source src = (x, y, depth).
+    Amplitude 1/r (r = 3D distance); with `ghost`, plus the sea-surface
+    reflection (image source at -depth, reflection coefficient -1).
+    Independent band-limited noise is added to every trace at `snr_db`
+    (signal/noise RMS ratio of that trace). `progress(i, n)` may return
+    False to cancel -> None. """
+    rng = np.random.default_rng(seed)
+    rx, ry, rz = (np.asarray(a, dtype=float) for a in (rx, ry, rz))
+    sx, sy, sz = src
+    nt = int(round(duration * fs))
+    r_dir = np.sqrt((rx - sx) ** 2 + (ry - sy) ** 2 + (rz - sz) ** 2)
+    r_gh = np.sqrt((rx - sx) ** 2 + (ry - sy) ** 2 + (rz + sz) ** 2)
+    r_dir = np.maximum(r_dir, 1.0)
+    max_delay = (r_gh.max() if ghost else r_dir.max()) / c
+    d0 = int(math.ceil(max_delay * fs)) + 1        # output starts here
+    nfft = 1 << int(math.ceil(math.log2(nt + d0)))
+    S = np.fft.rfft(sourceSignal(kind, nfft, fs, fmin, fmax, f0, rng))
+    w = 2 * np.pi * np.fft.rfftfreq(nfft, 1.0 / fs)
+    rref = np.median(r_dir)                        # amplitudes relative to it
+    out = np.empty((len(rx), nt), dtype=np.float32)
+    for i in range(len(rx)):
+        H = (rref / r_dir[i]) * np.exp(-1j * w * r_dir[i] / c)
+        if ghost:
+            H -= (rref / r_gh[i]) * np.exp(-1j * w * r_gh[i] / c)
+        u = np.fft.irfft(S * H, nfft)[d0:d0 + nt]
+        if snr_db is not None:
+            noise = _bandpass(rng.standard_normal(nt), fs, fmin, fmax)
+            noise *= (u.std() / (noise.std() or 1)) / 10 ** (snr_db / 20.0)
+            u = u + noise
+        out[i] = u
+        if progress is not None and progress(i + 1, len(rx)) is False:
+            return None
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Microseism (modelling): ambient noise generated at the sea surface,
+# defaults = Mero OBN line 1281, Julian day 045/2018 (swell Tp 12 s ->
+# fs = 0.17 Hz; guided modes from WNW, Scholte by conversion from ESE),
+# arriving at the array as a sum of plane waves. Made to exercise the
+# interferometry tools; calibrated on the Mero OBN survey (h ~ 2 km, fundo
+# alpha_b ~ 2100-2200 m/s, Scholte 1280 m/s at 0.17 Hz -> 830 m/s at
+# 0.25 Hz, guided modes from their cutoffs 0.27/0.8/1.3/1.9 Hz):
+#  - source spectrum A(f): secondary microseism at 2/Tp, generated where
+#    opposite swells meet (~ Hs1*Hs2*overlap(angle between the swells)),
+#    optional primary at 1/Tp, plus the "local sea" (wind sea, breaking
+#    waves): broadband level relative to the swell peak, ~ f^-p, which
+#    keeps the 0.5-3 Hz band (guided modes) energetic every day;
+#  - directions: von Mises lobes at the two swell directions (weights Hs1^2,
+#    Hs2^2) plus an isotropic part;
+#  - wave types, each with its own dispersion c(f):
+#    * guided acoustic modes of the water layer (Pekeris: pressure-release
+#      surface over a fluid half-space vp_b, rho_b), mode n above its cutoff
+#      f_n = (n - 1/2) c_w / (2 H sqrt(1 - c_w^2/vp_b^2)); n_modes = 0:
+#      every mode with cutoff below fmax; amplitude |sin(gamma H)|;
+#    * Scholte (fundamental mode) excited directly by the surface source:
+#      evanescent in the water, so its amplitude at a node of depth z is
+#      reduced by exp(-gamma z), gamma = w sqrt(1/c^2 - 1/c_w^2) (energy
+#      exp(-2 gamma h): ~1e-1 at 0.17 Hz, ~1e-6 at 0.4 Hz for h = 2 km);
+#      c(f) from a table of (f, c) picks (default: Mero line 1281) or from
+#      c = 0.9 Vs(lambda/3), Vs(z) = vs0 + vs_grad z (capped at vs_max);
+#    * Scholte converted from the guided modes at a lateral heterogeneity
+#      (optional): no exp(-gamma z) loss, present where the modes exist
+#      (f above the first cutoff), arriving from its own direction conv_az;
+#    * near-vertical water reverberation (optional, K ~ 0 part of the
+#      source, pre-critical): steep plane waves (apparent velocity vert_c)
+#      filtered at each node by the surface/bottom resonance
+#      (1 + R_b) / (1 + R_b exp(-i 4 pi f z / c_w)), R_b = (rho_b vp_b -
+#      rho_w c_w) / (rho_b vp_b + rho_w c_w): peaks at (n + 1/2) c_w / (2z),
+#      multiples every 2z/c_w.
+#  Every (azimuth, wave type) has an independent random spectrum, so the
+#  field is stationary and diffuse within its directional distribution.
+# ---------------------------------------------------------------------------
+MICRO_VERSION = 3
+# Scholte (fundamental mode) phase velocity, Mero OBN line 1281 (picks
+# 0.17-0.25 Hz; 0.10, 0.30, 0.40 and 1.0 Hz extrapolated): f:c pairs
+SCHOLTE_TABLE_MERO = ('0.10:1400, 0.17:1280, 0.20:1070, 0.25:830, '
+                      '0.30:750, 0.40:650, 1.00:650')
+MICRO_DEFAULTS = dict(version=MICRO_VERSION,
+                      duration=180.0, fs=20.0, fmin=0.05, fmax=3.0,
+                      hs1=3.0, tp=12.0, az1=292.5, angle=150.0, hs2=2.0,
+                      spread=20.0, iso=0.2, primary=0.1,
+                      local_db=-10.0, local_fmin=0.5, local_fmax=3.0,
+                      local_p=1.0,
+                      c_w=1500.0, rho_w=1000.0, depth=None, vp_b=2150.0,
+                      rho_b=2000.0, n_modes=0, w_water=1.0,
+                      sch_model='table', sch_table=SCHOLTE_TABLE_MERO,
+                      vs0=300.0, vs_grad=1.0, vs_max=1450.0, w_scholte=1.0,
+                      sch_coupling=True, conv_level=0.5, conv_az=112.5,
+                      conv_spread=15.0, w_vert=0.0, vert_c=6000.0,
+                      snr=10.0, n_az=72)
+MAX_MODES = 40
+
+
+def modeCutoffs(H, c_w=1500.0, vp_b=2150.0, n_modes=0, fmax=None):
+    """ Cutoff frequencies f_n = (n - 1/2) c_w / (2 H sqrt(1 - c_w^2/vp_b^2))
+    of the guided modes; n_modes = 0: all those below fmax (max MAX_MODES).
+    [] when vp_b <= c_w (no trapped modes) or H <= 0. """
+    if H <= 0 or vp_b <= c_w:
+        return []
+    q = math.sqrt(1.0 - (c_w / vp_b) ** 2)
+    step = c_w / (2.0 * H * q)
+    if n_modes and n_modes > 0:
+        n = int(n_modes)
+    else:
+        n = 0 if fmax is None else int(min(MAX_MODES, max(0, fmax / step + 0.5)))
+    return [(m + 0.5) * step for m in range(n)]
+
+
+def bottomReflection(c_w=1500.0, rho_w=1000.0, vp_b=2150.0, rho_b=2000.0):
+    """Normal-incidence pressure reflection coefficient of the seafloor."""
+    z1, z2 = rho_w * c_w, rho_b * vp_b
+    return (z2 - z1) / (z2 + z1)
+
+
+def pekerisModes(f, H, c_w=1500.0, vp_b=1800.0, rho_w=1000.0, rho_b=1800.0,
+                 n_modes=3):
+    """ Phase velocity (n_modes, len(f)) of the normal modes of a water
+    layer of depth H (pressure-release surface) over a fluid half-space;
+    NaN below the mode cutoff. Also returns gamma*H (vertical phase at the
+    seafloor), for the mode amplitude sin(gamma H) at the bottom. """
+    f = np.asarray(f, dtype=float)
+    w = 2 * np.pi * f
+    X = w * H * math.sqrt(max(1.0 / c_w ** 2 - 1.0 / vp_b ** 2, 0.0))
+    c = np.full((n_modes, len(f)), np.nan)
+    gh = np.full((n_modes, len(f)), np.nan)
+    r = rho_b / rho_w
+    for n in range(1, n_modes + 1):
+        lo = np.full(len(f), (n - 0.5) * np.pi)
+        ok = X > lo + 1e-9
+        if not ok.any():
+            continue
+        hi = np.minimum(n * np.pi, X)
+        a, b = lo[ok] + 1e-9, hi[ok] - 1e-9
+        Xo = X[ok]
+
+        def F(x):
+            eta = np.sqrt(np.maximum(Xo ** 2 - x ** 2, 1e-30))
+            return np.tan(x) + r * x / eta       # increasing in (a, b)
+        for _ in range(60):
+            m = 0.5 * (a + b)
+            neg = F(m) < 0
+            a = np.where(neg, m, a)
+            b = np.where(neg, b, m)
+        x = 0.5 * (a + b)                           # gamma * H
+        k = np.sqrt(np.maximum((w[ok] / c_w) ** 2 - (x / H) ** 2, 1e-30))
+        c[n - 1, ok] = w[ok] / k
+        gh[n - 1, ok] = x
+    return c, gh
+
+
+def scholteVelocity(f, vs0=300.0, vs_grad=1.0, vs_max=1200.0):
+    """ Scholte phase velocity c(f) = 0.9 Vs(lambda/3), Vs(z) = vs0 +
+    vs_grad*z capped at vs_max (fixed point solved in closed form). """
+    f = np.maximum(np.asarray(f, dtype=float), 1e-6)
+    cap = 0.9 * vs_max
+    den = 1.0 - 0.3 * vs_grad / f
+    c = np.where(den > 0, 0.9 * vs0 / np.where(den > 0, den, 1.0), cap)
+    return np.clip(c, 0.9 * vs0, cap)
+
+
+def parseScholteTable(text):
+    """ 'f:c, f:c, ...' -> (f (n,), c (n,)) sorted by f; ValueError if
+    fewer than 2 valid pairs or a non-positive value. """
+    pts = []
+    for item in re.split(r'[,;\s]+', (text or '').strip()):
+        if not item:
+            continue
+        try:
+            a, b = item.split(':')
+            fq, cv = float(a), float(b)
+        except ValueError:
+            raise ValueError("tabela da Scholte: '%s' nao e f:c" % item)
+        if fq <= 0 or cv <= 0:
+            raise ValueError("tabela da Scholte: valores devem ser > 0 (%s)" % item)
+        pts.append((fq, cv))
+    if len(pts) < 2:
+        raise ValueError("tabela da Scholte: de pelo menos 2 pares f:c")
+    pts.sort()
+    return np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
+
+
+def scholteTable(f, table=SCHOLTE_TABLE_MERO):
+    """ Scholte phase velocity interpolated (linear in log f) in a table
+    'f:c, ...'; constant outside it. """
+    tf, tc = parseScholteTable(table)
+    f = np.maximum(np.asarray(f, dtype=float), 1e-6)
+    return np.interp(np.log(f), np.log(tf), tc)
+
+
+def scholteDispersion(f, sch_model='table', sch_table=SCHOLTE_TABLE_MERO,
+                      vs0=300.0, vs_grad=1.0, vs_max=1450.0):
+    if sch_model == 'table':
+        return scholteTable(f, sch_table)
+    return scholteVelocity(f, vs0, vs_grad, vs_max)
+
+
+def scholteCoupling(f, c, z, c_w=1500.0):
+    """ Amplitude factor exp(-gamma z) of the Scholte excited by a source at
+    the sea surface, gamma = 2 pi f sqrt(1/c^2 - 1/c_w^2) (0 if c >= c_w);
+    the energy factor is its square, exp(-2 gamma z). Broadcasts. """
+    f, c = np.asarray(f, dtype=float), np.asarray(c, dtype=float)
+    g = 2 * np.pi * f * np.sqrt(np.maximum(1.0 / c ** 2 - 1.0 / c_w ** 2, 0.0))
+    return np.exp(-g * np.asarray(z, dtype=float))
+
+
+def _bandTaper(f, f0, f1, rel=0.2):
+    """1 inside [f0, f1], cosine rolloff over rel*f0 below and rel*f1 above."""
+    f = np.asarray(f, dtype=float)
+    m = ((f >= f0) & (f <= f1)).astype(float)
+    a, b = f0 * (1 - rel), f1 * (1 + rel)
+    r = (f >= a) & (f < f0)
+    if f0 > a:
+        m[r] = 0.5 - 0.5 * np.cos(np.pi * (f[r] - a) / (f0 - a))
+    r = (f > f1) & (f <= b)
+    if b > f1:
+        m[r] = 0.5 + 0.5 * np.cos(np.pi * (f[r] - f1) / (b - f1))
+    return m
+
+
+def microseismSpectrum(f, hs1=3.0, hs2=2.0, tp=12.0, angle=150.0,
+                       primary=0.1, local_db=None, local_fmin=0.5,
+                       local_fmax=3.0, local_p=1.0, parts=False):
+    """ Amplitude spectrum of the source (arbitrary units): secondary peak
+    at 2/Tp (~ Hs1*Hs2*overlap), primary at 1/Tp (~ primary *
+    (Hs1^2 + Hs2^2)/2) -- gaussian peaks of relative width 0.2 -- plus the
+    local sea: 10^(local_db/20) x (swell peak) x (f/local_fmin)^-local_p
+    in local_fmin..local_fmax (local_db None or <= -99: none; without
+    swell the reference is 1). parts: (swell, local) separately. """
+    f = np.asarray(f, dtype=float)
+    a = math.radians(angle)
+    overlap = 0.05 + 0.95 * ((1.0 - math.cos(a)) / 2.0) ** 2
+    f2, f1 = 2.0 / tp, 1.0 / tp
+    sec_pk = hs1 * hs2 * overlap
+    pri_pk = primary * 0.5 * (hs1 ** 2 + hs2 ** 2)
+    swell = sec_pk * np.exp(-0.5 * ((f - f2) / (0.2 * f2)) ** 2) + \
+        pri_pk * np.exp(-0.5 * ((f - f1) / (0.2 * f1)) ** 2)
+    local = np.zeros_like(f)
+    if local_db is not None and local_db > -99 and local_fmax > local_fmin > 0:
+        ref = max(sec_pk, pri_pk) or 1.0
+        local = ref * 10 ** (local_db / 20.0) * \
+            (np.maximum(f, 1e-6) / local_fmin) ** (-local_p) * \
+            _bandTaper(f, local_fmin, local_fmax)
+    return (swell, local) if parts else swell + local
+
+
+def microseismDirections(n_az, az1=180.0, angle=150.0, hs1=3.0, hs2=2.0,
+                         spread=20.0, iso=0.2):
+    """ Azimuths (deg, where the energy comes FROM, N=0 clockwise) and
+    energy weights (sum 1): von Mises lobes at az1 and az1 + angle
+    (weights Hs1^2, Hs2^2) + an isotropic fraction `iso`. """
+    az = np.arange(n_az) * 360.0 / n_az
+    kappa = 1.0 / max(math.radians(max(spread, 1.0)) ** 2, 1e-6)
+    lobes = np.zeros(n_az)
+    for a0, h in ((az1, hs1), (az1 + angle, hs2)):
+        d = np.radians(az - a0)
+        g = np.exp(kappa * (np.cos(d) - 1.0))
+        lobes += h ** 2 * g / g.sum()
+    if lobes.sum() <= 0:
+        lobes[:] = 1.0
+    lobes = lobes / lobes.sum()
+    w = (1.0 - iso) * lobes + iso / n_az
+    return az, w / w.sum()
+
+
+def simulateMicroseism(rx, ry, rz, duration=180.0, fs=20.0, fmin=0.05,
+                       fmax=3.0, hs1=3.0, tp=12.0, az1=292.5, angle=150.0,
+                       hs2=2.0, spread=20.0, iso=0.2, primary=0.1,
+                       local_db=-10.0, local_fmin=0.5, local_fmax=3.0,
+                       local_p=1.0, c_w=1500.0, rho_w=1000.0, depth=None,
+                       vp_b=2150.0, rho_b=2000.0, n_modes=0, w_water=1.0,
+                       sch_model='table', sch_table=SCHOLTE_TABLE_MERO,
+                       vs0=300.0, vs_grad=1.0, vs_max=1450.0, w_scholte=1.0,
+                       sch_coupling=True, conv_level=0.5, conv_az=112.5,
+                       conv_spread=15.0, w_vert=0.0, vert_c=6000.0,
+                       snr=10.0, n_az=72, seed=None, progress=None,
+                       version=None):
+    """ Microseism traces (n_rec, nt) float32 at receivers (rx, ry, rz; rz =
+    water depth at each node) -- see the block comment above. depth: water
+    depth of the modes (None = median of rz). snr (dB): independent local
+    noise at every receiver (None = none). `progress(i, n)` may return
+    False to cancel -> None. Returns (traces, info). """
+    rng = np.random.default_rng(seed)
+    rx, ry, rz = (np.asarray(a, dtype=float) for a in (rx, ry, rz))
+    n = len(rx)
+    nt = int(round(duration * fs))
+    H = float(np.median(rz)) if not depth else float(depth)
+    freqs = np.fft.rfftfreq(nt, 1.0 / fs)
+    band = np.flatnonzero((freqs >= fmin) & (freqs <= fmax) & (freqs > 0))
+    if len(band) == 0:
+        raise ValueError("nenhuma frequencia na banda %.3f-%.3f Hz" % (fmin, fmax))
+    f = freqs[band]
+    # band edges tapered (as _bandpass) to avoid ringing
+    taper = np.ones(len(f))
+    edge = max(0.1 * (fmax - fmin), freqs[1])
+    lo, hi = f < fmin + edge, f > fmax - edge
+    taper[lo] = 0.5 - 0.5 * np.cos(np.pi * (f[lo] - fmin) / edge)
+    taper[hi] = 0.5 - 0.5 * np.cos(np.pi * (fmax - f[hi]) / edge)
+    A = microseismSpectrum(f, hs1, hs2, tp, angle, primary, local_db,
+                           local_fmin, local_fmax, local_p) * taper
+    az, wdir = microseismDirections(n_az, az1, angle, hs1, hs2, spread, iso)
+    prop = np.radians(az + 180.0)       # propagation = opposite of "from"
+    ex, ey = np.sin(prop), np.cos(prop)
+    cuts = modeCutoffs(H, c_w, vp_b, n_modes, fmax)
+    nm = len(cuts)
+    cs = scholteDispersion(f, sch_model, sch_table, vs0, vs_grad, vs_max)
+    R_b = bottomReflection(c_w, rho_w, vp_b, rho_b)
+    # wave types: dict(c (F,), amp (F,), w (K,), name, node = per-node
+    # factor (z (chunk,), F) -> (chunk, F) or None)
+    types = []
+    if w_water > 0 and nm:
+        cm, gh = pekerisModes(f, H, c_w, vp_b, rho_w, rho_b, nm)
+        for m in range(nm):
+            ok = np.isfinite(cm[m])
+            if ok.any():
+                amp = np.where(ok, np.abs(np.sin(np.nan_to_num(gh[m]))), 0.0)
+                types.append(dict(c=np.where(ok, cm[m], c_w), amp=w_water * amp,
+                                  w=wdir, name='modo guiado n=%d' % (m + 1), node=None))
+    if w_scholte > 0:
+        node = None
+        if sch_coupling:
+            def node(z, _c=cs):
+                return scholteCoupling(f[None, :], _c[None, :], z[:, None], c_w)
+        types.append(dict(c=cs, amp=w_scholte * np.ones(len(f)), w=wdir,
+                          name='Scholte', node=node))
+    if conv_level > 0:
+        f1 = cuts[0] if cuts else 0.0
+        step = 0.5 * (1 + np.tanh((f - f1) / max(0.1 * f1, 1e-3))) if f1 else \
+            np.ones(len(f))
+        _, wconv = microseismDirections(n_az, conv_az, 0.0, 1.0, 0.0,
+                                        conv_spread, 0.0)
+        types.append(dict(c=cs, amp=conv_level * step, w=wconv,
+                          name='Scholte convertida', node=None))
+    if w_vert > 0:
+        def vnode(z):
+            e = np.exp(-1j * 4 * np.pi * f[None, :] * z[:, None] / c_w)
+            return (1 + R_b) / (1 + R_b * e)
+        types.append(dict(c=np.full(len(f), float(vert_c)),
+                          amp=w_vert * np.ones(len(f)), w=wdir,
+                          name='reverberacao vertical', node=vnode))
+    if not types:
+        raise ValueError("nenhum tipo de onda (pesos zero ou modos abaixo "
+                         "da frequencia de corte)")
+    x0, y0 = rx - rx.mean(), ry - ry.mean()
+    proj = (x0[:, None] * ex[None, :] + y0[:, None] * ey[None, :]).astype(np.float32)
+    for t in types:
+        xi = (rng.standard_normal((len(f), n_az))
+              + 1j * rng.standard_normal((len(f), n_az))) / math.sqrt(2)
+        t['k'] = (2 * np.pi * f / t['c']).astype(np.float32)
+        t['C'] = ((A * t['amp'])[:, None] * np.sqrt(t['w'])[None, :] * xi
+                  ).astype(np.complex64)
+    U = np.zeros((n, len(freqs)), dtype=np.complex128)
+    chunk = max(1, int(3e6 // max(len(f) * n_az, 1)))
+    for i0 in range(0, n, chunk):
+        i1 = min(n, i0 + chunk)
+        acc = np.zeros((i1 - i0, len(f)), dtype=np.complex128)
+        for t in types:
+            ph = np.exp(-1j * (t['k'][None, :, None] * proj[i0:i1, None, :]))
+            part = np.einsum('ifk,fk->if', ph, t['C'])
+            if t['node'] is not None:
+                part = part * t['node'](rz[i0:i1])
+            acc += part
+        U[i0:i1, band] = acc
+        if progress is not None and progress(i1, n) is False:
+            return None
+    out = np.fft.irfft(U, nt, axis=1) * nt
+    if snr is not None:
+        rms = float(np.sqrt(np.mean(out ** 2))) or 1.0
+        for i in range(n):
+            e = _bandpass(rng.standard_normal(nt), fs, fmin, fmax)
+            out[i] += e * (rms / (e.std() or 1.0)) / 10 ** (snr / 20.0)
+    fpk = 2.0 / tp
+    kpk = int(np.argmin(np.abs(f - fpk)))
+    cpk = float(scholteDispersion([fpk], sch_model, sch_table, vs0, vs_grad,
+                                  vs_max)[0])
+    info = dict(depth=H, f_peak=fpk, cutoffs=cuts, n_modes=nm, R_b=R_b,
+                comb=c_w / (2 * H),
+                coupling_peak=float(scholteCoupling(fpk, cpk, H, c_w) ** 2),
+                c_at_peak={t['name']: float(t['c'][kpk]) for t in types
+                           if t['amp'][kpk] > 0},
+                types=[t['name'] for t in types])
+    return out.astype(np.float32), info
+
+
+def save(path, traces, ids, rx, ry, rz, fs, meta):
+    np.savez_compressed(path, traces=traces, ids=np.asarray(ids, dtype=str),
+                        x=np.asarray(rx), y=np.asarray(ry), z=np.asarray(rz),
+                        fs=float(fs), meta=json.dumps(meta))
+
+
+def load(path):
+    with np.load(path, allow_pickle=False) as d:
+        out = {k: d[k] for k in ('traces', 'ids', 'x', 'y', 'z')}
+        out['fs'] = float(d['fs'])
+        out['meta'] = json.loads(str(d['meta']))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Direction from the cross-correlation asymmetry
+# ---------------------------------------------------------------------------
+def sectorNeighbours(x, y, i, k, dmax, tree=None, ncand=96):
+    """ Neighbours of node i: the nearest one in each of k angular sectors
+    (360/k degrees each) within dmax -- so that, in a survey of receiver
+    lines, the neighbours are not all on the same line (pairs along one
+    line only measure the along-line component of the noise direction).
+    Returns indices sorted by distance. """
+    from scipy.spatial import cKDTree
+    if tree is None:
+        tree = cKDTree(np.column_stack([x, y]))
+    n = len(x)
+    d, idx = tree.query((x[i], y[i]), k=min(ncand, n),
+                        distance_upper_bound=dmax)
+    d, idx = np.atleast_1d(d), np.atleast_1d(idx)
+    ok = (idx < n) & (idx != i) & np.isfinite(d)
+    d, idx = d[ok], idx[ok]
+    k = max(int(k), 1)
+    best = {}
+    for dist, j in zip(d, idx):           # sorted by distance
+        az = math.atan2(x[j] - x[i], y[j] - y[i]) % (2 * math.pi)
+        s = int(az / (2 * math.pi / k)) % k
+        if s not in best:
+            best[s] = (dist, int(j))
+    return [j for _, j in sorted(best.values())]
+
+
+def _pairs(x, y, k, dmax):
+    """Pairs (i < j) of each node with its k nearest neighbours AND its
+    nearest neighbour in each of k angular sectors (sectorNeighbours), all
+    within dmax."""
+    from scipy.spatial import cKDTree
+    tree = cKDTree(np.column_stack([x, y]))
+    pairs = set()
+    d, idx = tree.query(np.column_stack([x, y]), k=min(k + 1, len(x)))
+    for i in range(len(x)):
+        near = [int(j) for dist, j in zip(np.atleast_1d(d[i])[1:],
+                                          np.atleast_1d(idx[i])[1:])
+                if j < len(x) and dist <= dmax]
+        for j in near + sectorNeighbours(x, y, i, k, dmax, tree):
+            pairs.add((min(i, j), max(i, j)))
+    return np.array(sorted(pairs), dtype=int).reshape(-1, 2)
+
+
+def lineSpacing(x, y):
+    """ Median distance from each node to the nearest node OFF its local
+    line direction (> 45 deg from its nearest neighbour) -- the distance
+    between receiver lines; None if there is no such node. """
+    from scipy.spatial import cKDTree
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    n = len(x)
+    if n < 3:
+        return None
+    tree = cKDTree(np.column_stack([x, y]))
+    d, idx = tree.query(np.column_stack([x, y]), k=min(64, n))
+    cross = []
+    cos45 = math.cos(math.radians(45))
+    for i in range(n):
+        j0 = idx[i, 1]
+        ux, uy = x[j0] - x[i], y[j0] - y[i]
+        nu = math.hypot(ux, uy) or 1.0
+        for dist, j in zip(d[i, 2:], idx[i, 2:]):
+            if j >= n:
+                break
+            vx, vy = x[j] - x[i], y[j] - y[i]
+            if abs(ux * vx + uy * vy) / (nu * (math.hypot(vx, vy) or 1.0)) < cos45:
+                cross.append(dist)
+                break
+    return float(np.median(cross)) if cross else None
+
+
+def autoDmax(x, y):
+    """ Default maximum pair distance: reaches the neighbouring receiver
+    line. 4 x the nearest spacing, or 1.5 x the distance between lines
+    (lineSpacing), whichever is larger. """
+    base = 4.0 * medianSpacing(x, y)
+    ls = lineSpacing(x, y)
+    return base if ls is None else max(base, 1.5 * ls)
+
+
+def medianSpacing(x, y):
+    from scipy.spatial import cKDTree
+    pts = np.column_stack([x, y])
+    if len(pts) < 2:
+        return 1.0
+    d, _ = cKDTree(pts).query(pts, k=2)
+    return float(np.median(d[:, 1]))
+
+
+def direction(traces, x, y, z, fs, c=1500.0, fmin=5.0, fmax=80.0,
+              seg_len=20.0, whiten=True, k=8, dmax=None, src_depth=10.0,
+              progress=None):
+    """ Noise direction from the asymmetry of the pairs' cross-correlation.
+    Returns a dict (see module doc) or None if cancelled:
+      pairs (P,2), asym (P,), node_vec (n,2) (sum of a*e per node),
+      node_conf (n,) (|sum| / sum|a|, 0..1), azimuth (deg, N=0 clockwise,
+      of the sum over all pairs), azimuth_conf, location ((x, y) or None),
+      centroid, n_seg. """
+    x, y, z = (np.asarray(a, dtype=float) for a in (x, y, z))
+    n, nt = traces.shape
+    if dmax is None:
+        dmax = autoDmax(x, y)
+    pairs = _pairs(x, y, k, dmax)
+    if len(pairs) == 0:
+        raise ValueError("nenhum par de OBNs dentro de %.0f m" % dmax)
+
+    # segments, each FFT'd once per trace; correlations stacked over them
+    spec = None
+    for i in range(n):
+        sp, nfft = _segSpectra(traces[i:i + 1], fs, fmin, fmax, seg_len, whiten)
+        if spec is None:
+            spec = np.empty((n,) + sp.shape[1:], dtype=np.complex64)
+        spec[i] = sp[0]
+        if progress is not None and progress(i + 1, n + len(pairs)) is False:
+            return None
+    n_seg = spec.shape[1]
+
+    margin = min(2.0 / max(fmin, 0.1), 0.5)
+    asym = np.zeros(len(pairs))
+    lag = np.zeros(len(pairs))
+    chunk = 256
+    for c0 in range(0, len(pairs), chunk):
+        pp = pairs[c0:c0 + chunk]
+        Cf = (np.conj(spec[pp[:, 0]]) * spec[pp[:, 1]]).sum(axis=1)
+        cc = np.fft.irfft(Cf, nfft, axis=1)          # lag 0 at 0, negatives at end
+        for m, (i, j) in enumerate(pp):
+            d3 = math.sqrt((x[i] - x[j]) ** 2 + (y[i] - y[j]) ** 2
+                           + (z[i] - z[j]) ** 2)
+            w = min(int(math.ceil((d3 / c + margin) * fs)), nfft // 2 - 1)
+            causal = cc[m, 1:w + 1]
+            acausal = cc[m, nfft - w:]
+            ec, ea = float((causal ** 2).sum()), float((acausal ** 2).sum())
+            asym[c0 + m] = (ec - ea) / (ec + ea) if ec + ea > 0 else 0.0
+            win = np.concatenate([acausal, cc[m, :w + 1]])
+            lag[c0 + m] = (int(np.argmax(np.abs(win))) - w) / fs
+        if progress is not None and progress(
+                n + min(c0 + chunk, len(pairs)), n + len(pairs)) is False:
+            return None
+
+    # a_ij * unit vector j -> i points towards the source, for both nodes
+    e = np.column_stack([x[pairs[:, 0]] - x[pairs[:, 1]],
+                         y[pairs[:, 0]] - y[pairs[:, 1]]])
+    e /= np.maximum(np.linalg.norm(e, axis=1), 1e-9)[:, None]
+    contrib = asym[:, None] * e
+    node_vec = np.zeros((n, 2))
+    node_abs = np.zeros(n)
+    M = np.zeros((n, 2, 2))
+    outer = e[:, :, None] * e[:, None, :]
+    for col in (0, 1):
+        np.add.at(node_vec, pairs[:, col], contrib)
+        np.add.at(node_abs, pairs[:, col], np.abs(asym))
+        np.add.at(M, pairs[:, col], outer)
+    node_conf = np.linalg.norm(node_vec, axis=1) / np.maximum(node_abs, 1e-12)
+    # Direction per node: least squares a_ij ~ d . e_ij, i.e. d = M^-1 b --
+    # removes the bias of a one-sided neighbourhood (edge/corner nodes),
+    # where the plain sum b leans towards where the neighbours are.
+    for i in range(n):
+        if np.linalg.cond(M[i]) < 20:
+            d = np.linalg.solve(M[i], node_vec[i])
+            nd, nb = np.linalg.norm(d), np.linalg.norm(node_vec[i])
+            if nd > 0:
+                node_vec[i] = d / nd * nb
+
+    total = contrib.sum(axis=0)
+    azimuth = math.degrees(math.atan2(total[0], total[1])) % 360.0
+    azimuth_conf = float(np.linalg.norm(total) / max(np.abs(asym).sum(), 1e-12))
+
+    location, misfit = locate(x, y, z, pairs, lag, c, src_depth, fs)
+    return dict(pairs=pairs, asym=asym, lag=lag, node_vec=node_vec,
+                node_conf=node_conf, azimuth=azimuth,
+                azimuth_conf=azimuth_conf, location=location,
+                misfit=misfit, centroid=(float(x.mean()), float(y.mean())),
+                n_seg=n_seg, dmax=dmax)
+
+
+def locate(x, y, z, pairs, lag, c, src_depth=10.0, fs=250.0, n=61):
+    """ Source position from the correlation peak lags: lag_ij ~
+    (r_j - r_i)/c, grid search (then two finer passes) over the array
+    extent enlarged 1.5x on each side, robust misfit = median |error|.
+    Returns ((x, y), misfit_s) or (None, misfit_s) when the fit is poor
+    (misfit > 3 samples) or the best point is on the search border --
+    source too far away: only the azimuth is meaningful. """
+    x, y, z = (np.asarray(a, dtype=float) for a in (x, y, z))
+    i, j = pairs[:, 0], pairs[:, 1]
+    span = max(x.max() - x.min(), y.max() - y.min(), 1.0)
+    cx, cy = (x.max() + x.min()) / 2, (y.max() + y.min()) / 2
+    half = span * 2.0
+    best = None
+    for _ in range(3):
+        gx = np.linspace(cx - half, cx + half, n)
+        gy = np.linspace(cy - half, cy + half, n)
+        GX, GY = [a.ravel() for a in np.meshgrid(gx, gy)]
+        mis = np.empty(len(GX))
+        for c0 in range(0, len(GX), 512):
+            px, py = GX[c0:c0 + 512, None], GY[c0:c0 + 512, None]
+            r = np.sqrt((px - x) ** 2 + (py - y) ** 2 + (z - src_depth) ** 2)
+            pred = (r[:, j] - r[:, i]) / c
+            mis[c0:c0 + 512] = np.median(np.abs(pred - lag[None, :]), axis=1)
+        k = int(np.argmin(mis))
+        on_border = (k % n in (0, n - 1)) or (k // n in (0, n - 1))
+        if best is None:
+            first_border = on_border
+        best = (GX[k], GY[k], float(mis[k]))
+        cx, cy = GX[k], GY[k]
+        half = half * 4.0 / (n - 1)
+    if first_border or best[2] > 3.0 / fs:
+        return None, best[2]
+    return (float(best[0]), float(best[1])), best[2]
+
+
+def azimuthFrom(p0, p1):
+    """Azimuth (deg, N=0 clockwise) from point p0 to p1."""
+    return math.degrees(math.atan2(p1[0] - p0[0], p1[1] - p0[1])) % 360.0
+
+
+# ---------------------------------------------------------------------------
+# Plot / QC: line and OBN numbers, correlations of one OBN, SEG-Y output
+# ---------------------------------------------------------------------------
+def lineObn(ids):
+    """(line, obn) int arrays from the receiver ids: first 4 digits =
+    line, last 4 = node/receiver (OBN ids have 9 digits, PRM ids 8, as in
+    the receivers ascii); ids that don't fit (shorter than 8) -> line 0
+    and node = position in the file."""
+    lines, obns = [], []
+    for n, s in enumerate(ids):
+        s = str(s).strip()
+        try:
+            if len(s) < 8:
+                raise ValueError(s)
+            lines.append(int(s[0:4]))
+            obns.append(int(s[-4:]))
+        except ValueError:
+            lines.append(0)
+            obns.append(n + 1)
+    return np.array(lines, dtype=int), np.array(obns, dtype=int)
+
+
+def _segSpectra(traces, fs, fmin, fmax, seg_len, whiten):
+    """(spec (n, n_seg, nf), nfft): spectra of the tapered segments of each
+    trace, optionally whitened, zero outside fmin..fmax -- the same
+    pre-processing as direction()."""
+    traces = np.atleast_2d(traces)
+    n, nt = traces.shape
+    seg = min(max(int(seg_len * fs), 16), nt)
+    n_seg = max(nt // seg, 1)
+    nfft = 1 << int(math.ceil(math.log2(2 * seg)))
+    f = np.fft.rfftfreq(nfft, 1.0 / fs)
+    band = (f >= fmin) & (f <= fmax)
+    taper = np.hanning(seg)
+    spec = np.empty((n, n_seg, len(f)), dtype=np.complex64)
+    for i in range(n):
+        for s in range(n_seg):
+            u = traces[i, s * seg:(s + 1) * seg].astype(float)
+            U = np.fft.rfft((u - u.mean()) * taper, nfft)
+            if whiten:
+                amp = np.convolve(np.abs(U), np.ones(9) / 9.0, mode='same')
+                U = U / np.maximum(amp, 1e-12 * (amp.max() or 1))
+            U[~band] = 0
+            spec[i, s] = U
+    return spec, nfft
+
+
+def correlate(traces, master, others, fs, fmin=5.0, fmax=80.0, seg_len=20.0,
+              whiten=True, maxlag=2.0):
+    """ Cross-correlations C(tau) = sum u_master(t) u_other(t + tau) (stacked
+    over segments, same processing as direction()), tau = -maxlag..maxlag.
+    Returns (lags (L,), cc (len(others), L)); others may include master
+    itself (its autocorrelation, always symmetric). Positive lag energy =
+    noise reaches the master first = source on the master's side. """
+    idx = [master] + list(others)
+    spec, nfft = _segSpectra(traces[idx], fs, fmin, fmax, seg_len, whiten)
+    w = min(int(round(maxlag * fs)), nfft // 2 - 1)
+    Cf = (np.conj(spec[0:1]) * spec[1:]).sum(axis=1)
+    cc = np.fft.irfft(Cf, nfft, axis=1)
+    cc = np.concatenate([cc[:, nfft - w:], cc[:, :w + 1]], axis=1)
+    return np.arange(-w, w + 1) / fs, cc
+
+
+def bandSpectra(traces, fs, fmin, fmax, seg_len, whiten, progress=None):
+    """ Segment spectra of every trace kept only at the band bins, for
+    many correlations with the same traces (VSGs): (spec (n, n_seg, nb)
+    complex64, bins (nb,) indices in the rfft of length nfft, nfft), or
+    None if cancelled. Same pre-processing as _segSpectra/direction(). """
+    traces = np.atleast_2d(traces)
+    n, nt = traces.shape
+    seg = min(max(int(seg_len * fs), 16), nt)
+    n_seg = max(nt // seg, 1)
+    nfft = 1 << int(math.ceil(math.log2(2 * seg)))
+    f = np.fft.rfftfreq(nfft, 1.0 / fs)
+    bins = np.flatnonzero((f >= fmin) & (f <= fmax))
+    if len(bins) == 0:
+        raise ValueError("nenhuma frequencia na banda %.3f-%.3f Hz" % (fmin, fmax))
+    taper = np.hanning(seg)
+    spec = np.empty((n, n_seg, len(bins)), dtype=np.complex64)
+    for i in range(n):
+        u = traces[i, :n_seg * seg].reshape(n_seg, seg).astype(float)
+        u = (u - u.mean(axis=1, keepdims=True)) * taper
+        U = np.fft.rfft(u, nfft, axis=1)
+        if whiten:
+            k = np.ones(9) / 9.0
+            amp = np.array([np.convolve(np.abs(r), k, mode='same') for r in U])
+            U = U / np.maximum(amp, 1e-12 * (amp.max() or 1))
+        spec[i] = U[:, bins]
+        if progress is not None and i % 50 == 0 and progress(i, n) is False:
+            return None
+    return spec, bins, nfft
+
+
+def crossCorrelations(spec, bins, nfft, fs, master, others, maxlag,
+                      symmetric=False):
+    """ Correlations of trace `master` with `others` from bandSpectra
+    (stacked over the segments, divided by their number): (lags, cc
+    (len(others), L)), lag -maxlag..maxlag; symmetric: causal + acausal
+    averaged, lag 0..maxlag. """
+    Cf = (np.conj(spec[master])[None] * spec[others]).mean(axis=1)
+    full = np.zeros((len(others), nfft // 2 + 1), dtype=np.complex64)
+    full[:, bins] = Cf
+    cc = np.fft.irfft(full, nfft, axis=1)
+    w = min(int(round(maxlag * fs)), nfft // 2 - 1)
+    if symmetric:
+        pos = cc[:, :w + 1]
+        neg = np.concatenate([cc[:, :1], cc[:, nfft - w:][:, ::-1]], axis=1)
+        return np.arange(0, w + 1) / fs, 0.5 * (pos + neg)
+    cc = np.concatenate([cc[:, nfft - w:], cc[:, :w + 1]], axis=1)
+    return np.arange(-w, w + 1) / fs, cc
+
+
+def dispersionImage(traces, fs, t0, offsets, side='causal', fmin=0.1,
+                    fmax=3.0, cmin=200.0, cmax=3000.0, nc=300, eps=1e-3,
+                    df=0.005):
+    """ Phase-shift stacking (Park et al. 1998; paper eq. 17) of a virtual
+    source gather: D(w, c) = |sum_j U(w, x_j)/(|U(w, x_j)| + eps) exp(i w
+    x_j / c)|, normalised per frequency (kinematics only, no amplitudes).
+    traces (n, ns) with first sample at lag t0 (s); offsets (n,) -> x_j =
+    |offset|. side: 'causal' (tau >= 0: propagation away from the virtual
+    source), 'acausal' (tau <= 0, time-reversed) or 'both' (their mean).
+    df: frequency sampling of the image (zero padding; the true
+    resolution stays ~1/tau_max). Returns (f (nf,), c (nc,), D (nc, nf)). """
+    tr = np.asarray(traces, dtype=float)
+    ns = tr.shape[1]
+    lag = t0 + np.arange(ns) / fs
+    i0 = int(np.argmin(np.abs(lag)))
+    pos = tr[:, i0:]
+    neg = tr[:, i0::-1]
+    m = min(pos.shape[1], neg.shape[1]) if side == 'both' else None
+    if side == 'causal':
+        one = pos
+    elif side == 'acausal':
+        one = neg
+    elif side == 'both':
+        one = 0.5 * (pos[:, :m] + neg[:, :m])
+    else:
+        raise ValueError("side: causal, acausal ou both")
+    if one.shape[1] < 4:
+        raise ValueError("lado %s do VSG sem amostras" % side)
+    nt = one.shape[1]
+    taper = np.ones(nt)
+    k = max(1, nt // 10)
+    taper[-k:] = 0.5 + 0.5 * np.cos(np.pi * np.arange(k) / k)
+    nfft = 1 << int(np.ceil(np.log2(max(2 * nt, fs / df if df else 0))))
+    U = np.fft.rfft(one * taper, nfft, axis=1)
+    f = np.fft.rfftfreq(nfft, 1.0 / fs)
+    keep = (f >= max(fmin, f[1])) & (f <= fmax)
+    if not keep.any():
+        raise ValueError("nenhuma frequencia entre %.3f e %.3f Hz" % (fmin, fmax))
+    f, U = f[keep], U[:, keep]
+    Un = U / (np.abs(U) + eps * np.abs(U).max(axis=0, keepdims=True) + 1e-30)
+    x = np.abs(np.asarray(offsets, dtype=float))
+    c = np.linspace(cmin, cmax, int(nc))
+    w = 2 * np.pi * f
+    D = np.empty((len(c), len(f)))
+    for j, cj in enumerate(c):
+        D[j] = np.abs((Un * np.exp(1j * np.outer(x, w) / cj)).sum(axis=0))
+    D /= np.maximum(D.max(axis=0, keepdims=True), 1e-30)
+    return f, c, D
+
+
+def asymmetry(lags, cc, window):
+    """(Ec - Ea) / (Ec + Ea) of each row of cc inside |tau| <= window[i]."""
+    out = np.zeros(len(cc))
+    for i in range(len(cc)):
+        c = (lags > 0) & (lags <= window[i])
+        a = (lags < 0) & (lags >= -window[i])
+        ec, ea = float((cc[i, c] ** 2).sum()), float((cc[i, a] ** 2).sum())
+        out[i] = (ec - ea) / (ec + ea) if ec + ea > 0 else 0.0
+    return out
+
+
+# ---------------------------------------------------------------------------
+# SeaSeis .cseis (format version 0.4, the one SeaView/seaseis write): ASCII
+# "CSEIS0.4", int32 size of the file header, file header (super header +
+# trace-header definitions), then per trace the header values (packed in the
+# order defined, native types) + nsamp float32. Little-endian (as written by
+# seaseis on x86).
+# ---------------------------------------------------------------------------
+_CS_TYPES = {1: '<i4', 2: '<f4', 3: '<f8', 4: 'i1', 6: '<i8', 11: '<i2',
+             12: '<u2'}
+_CS_CODE = {'i': 1, 'f': 2, 'd': 3}
+
+# (name, type, description) of the trace headers written by writeCseis.
+# time_samp1/_us must come first: SeaSeis always defines them first and
+# copies the trace-header block as is.
+CSEIS_HEADERS = [
+    ('time_samp1', 'i', 'Absolute time of first sample [s], seconds since 01-Jan-1970'),
+    ('time_samp1_us', 'i', 'Absolute time of first sample [us], fraction'),
+    ('trcno', 'i', 'Trace number'),
+    ('ffid', 'i', 'Field file ID number'),
+    ('chan', 'i', 'Channel number'),
+    ('linenum', 'i', 'Line number'),
+    ('rcv', 'i', 'Receiver station number'),
+    ('obn_id', 'i', 'Receiver id (first 4 digits = line, last 4 = node)'),
+    ('source', 'i', 'Source station/Shot point number'),
+    ('offset', 'f', 'Source-receiver offset (signed) [m]'),
+    ('rec_x', 'd', 'Receiver X coordinate [m]'),
+    ('rec_y', 'd', 'Receiver Y coordinate [m]'),
+    ('rec_elev', 'f', 'Receiver elevation [m]'),
+    ('rec_wdep', 'f', 'Water depth at receiver [m]'),
+    ('sou_x', 'd', 'Source X coordinate [m]'),
+    ('sou_y', 'd', 'Source Y coordinate [m]'),
+    ('sou_z', 'f', 'Source Z coordinate [m]'),
+    ('sou_elev', 'f', 'Source elevation [m]'),
+    ('delay_time', 'f', 'Delay time [ms]'),
+    ('nsamp', 'i', 'Number of live samples'),
+    ('sampint_us', 'i', 'Sample interval [us]'),
+]
+
+
+def writeCseis(path, data, fs, headers, defs=None):
+    """ .cseis readable by SeaView/seaseis: one trace per row of data
+    (n, ns) float32, sample interval 1/fs; headers = list (per trace) of
+    dicts name -> value for the headers in `defs` (default CSEIS_HEADERS;
+    missing values = 0). trcno, nsamp and sampint_us are filled in. """
+    defs = defs or CSEIS_HEADERS
+    data = np.atleast_2d(np.asarray(data, dtype='<f4'))
+    n, ns = data.shape
+    dt_ms = 1000.0 / fs
+    h = bytearray()
+    h += struct.pack('<ifiiif', ns, dt_ms, 110, 500, 0, 1.0)  # XT domain
+    h += struct.pack('<ddiidddd', 0.0, 0.0, 1, 1, 0.0, 0.0, 0.0, 90.0)
+    h += struct.pack('<i', 0)                       # no ensemble keys
+    rec = np.dtype([(name, _CS_TYPES[_CS_CODE[t]]) for name, t, _ in defs])
+    h += struct.pack('<iii', 4, rec.itemsize, len(defs))
+    for name, t, desc in defs:
+        nb, db = name.encode(), desc.encode()
+        h += struct.pack('<bii', _CS_CODE[t], 1, len(nb)) + nb
+        h += struct.pack('<i', len(db)) + db
+    hv = np.zeros(n, dtype=rec)
+    for i in range(n):
+        vals = dict(headers[i]) if i < len(headers) else {}
+        vals.setdefault('trcno', i + 1)
+        vals.setdefault('nsamp', ns)
+        vals.setdefault('sampint_us', int(round(1e6 / fs)))
+        for k, v in vals.items():
+            if k in rec.names and v is not None:
+                hv[k][i] = v
+    with open(path, 'wb') as fh:
+        fh.write(b'CSEIS0.4')
+        fh.write(struct.pack('<i', len(h)))
+        fh.write(bytes(h))
+        out = np.empty(n, dtype=[('h', rec), ('s', '<f4', (ns,))])
+        out['h'] = hv
+        out['s'] = data
+        out.tofile(fh)
+
+
+def readCseis(path, mmap=False):
+    """ (traces (n, ns) float32, fs, headers dict name -> array (n,)) of a
+    .cseis written by SeaSeis (versions 0.3/0.4, 4-byte samples). mmap:
+    traces stay on disk (read-only memmap, read when indexed) and only the
+    headers are loaded -- for indexing big files. """
+    with open(path, 'rb') as fh:
+        ident = fh.read(8)
+        if not ident.startswith((b'CSEIS', b'OSEIS')):
+            raise ValueError("%s nao e um arquivo SeaSeis (.cseis)" % path)
+        if ident[5:8] not in (b'0.3', b'0.4'):
+            raise ValueError("versao .cseis %s nao suportada (so 0.3/0.4)"
+                             % ident[5:8].decode('ascii', 'replace'))
+        size = struct.unpack('<i', fh.read(4))[0]
+        h = fh.read(size)
+        ns, dt_ms = struct.unpack('<if', h[:8])
+        nkeys = struct.unpack('<i', h[80:84])[0]
+        p = 84
+        for _ in range(nkeys):
+            p += 4 + struct.unpack('<i', h[p:p + 4])[0]
+        bps, hblock, nh = struct.unpack('<iii', h[p:p + 12])
+        p += 12
+        if bps != 4:
+            raise ValueError("amostras comprimidas (%d bytes) nao suportadas" % bps)
+        fields, used = [], 0
+        for k in range(nh):
+            t = h[p]
+            ne, sn = struct.unpack('<ii', h[p + 1:p + 9])
+            name = h[p + 9:p + 9 + sn].decode('ascii', 'replace')
+            p += 9 + sn
+            p += 4 + struct.unpack('<i', h[p:p + 4])[0]
+            if t == 5:
+                fmt = 'S%d' % ne
+            elif t in _CS_TYPES:
+                fmt = _CS_TYPES[t] if ne == 1 else (_CS_TYPES[t], (ne,))
+            else:
+                raise ValueError("tipo de cabecalho %d (%s) nao suportado" % (t, name))
+            if name in [f[0] for f in fields]:
+                name = '%s_%d' % (name, k)
+            fields.append((name, fmt))
+        rec = np.dtype(fields)
+        if rec.itemsize != hblock:
+            raise ValueError("cabecalho de traco inconsistente (%d != %d bytes)"
+                             % (rec.itemsize, hblock))
+        dtype = [('h', rec), ('s', '<f4', (ns,))]
+        if mmap:
+            start = fh.tell()
+            raw = np.memmap(path, dtype=dtype, mode='r', offset=start)
+            heads = {name: np.array(raw['h'][name]) for name in rec.names}
+            return raw['s'], 1000.0 / dt_ms, heads
+        raw = np.fromfile(fh, dtype=dtype)
+    heads = {name: raw['h'][name] for name in rec.names}
+    return raw['s'].astype(np.float32), 1000.0 / dt_ms, heads
+
+
+def _sidecar(path):
+    return os.path.splitext(path)[0] + '.json'
+
+
+def _idNumber(s):
+    try:
+        return int(str(s).strip())
+    except ValueError:
+        return 0
+
+
+def saveCseis(path, traces, ids, rx, ry, rz, fs, meta):
+    """Modelled noise -> .cseis (headers: line/OBN, receiver X/Y/depth,
+    source X/Y/depth and offset) + <name>.json with the parameters."""
+    lines, obns = lineObn(ids)
+    src = meta.get('source')
+    heads = []
+    for i in range(len(ids)):
+        h = dict(ffid=lines[i], linenum=lines[i], chan=obns[i], rcv=obns[i],
+                 obn_id=_idNumber(ids[i]), rec_x=rx[i], rec_y=ry[i],
+                 rec_wdep=rz[i], rec_elev=-rz[i])
+        if src:
+            h.update(sou_x=src[0], sou_y=src[1], sou_z=src[2], sou_elev=-src[2],
+                     offset=math.hypot(rx[i] - src[0], ry[i] - src[1]))
+        heads.append(h)
+    writeCseis(path, traces, fs, heads)
+    with open(_sidecar(path), 'w') as fh:
+        json.dump(dict(meta, ids=[str(x) for x in ids]), fh, indent=1)
+
+
+_LN_RE = re.compile(r'[Ll]0*(\d+)\D{0,3}[Nn]0*(\d+)')
+
+
+def loadNoise(paths):
+    """ Noise traces from a .npz (modelling, old format) or one or more
+    .cseis (modelled or recorded). Returns dict traces (n, nt) float32,
+    ids, x, y, z (NaN when the file has no coordinates/depth -- fill them
+    from the OBN receivers layer), fs, meta (the <name>.json of the
+    modelling, {} for other files).
+    .cseis: one trace per OBN; the id comes from the obn_id header, else
+    linenum/rcv, else the L<line>N<obn> of the file name, else ffid/chan.
+    A file named L<line>N<obn> with several traces at the same place is
+    taken as consecutive records of that OBN and joined in time. """
+    if isinstance(paths, str):
+        paths = [paths]
+    paths = [p for p in paths if p]
+    if not paths:
+        raise ValueError("nenhum arquivo")
+    if len(paths) == 1 and paths[0].lower().endswith('.npz'):
+        return load(paths[0])
+    traces, ids, xs, ys, zs, fs, meta = [], [], [], [], [], None, {}
+    for p in paths:
+        tr, f, h = readCseis(p)
+        if fs is None:
+            fs = f
+        elif abs(f - fs) > 1e-6 * fs:
+            raise ValueError("amostragem diferente em %s (%.3f x %.3f Hz)"
+                             % (os.path.basename(p), f, fs))
+        m = _LN_RE.search(os.path.basename(p))
+        n = len(tr)
+        if m and n > 1 and all(np.ptp(h[k]) == 0 for k in ('rec_x', 'rec_y')
+                               if k in h):
+            tr = tr.reshape(1, -1)                 # records of one OBN
+            h = {k: v[:1] for k, v in h.items()}
+            n = 1
+
+        def get(k):
+            return h[k].astype(float) if k in h else np.zeros(n)
+        x, y = get('rec_x'), get('rec_y')
+        oid, ln, rv = get('obn_id'), get('linenum'), get('rcv')
+        ff, ch = get('ffid'), get('chan')
+        for i in range(n):
+            if oid[i] > 0:
+                # the id is stored as a number: rebuild its leading zeros
+                # from line/receiver (OBN 9 digits LLLL0NNNN, PRM 8 digits
+                # LLLLNNNN), else 9 digits
+                rid = '%09d' % oid[i]
+                if ln[i] > 0 and rv[i] > 0:
+                    for fmt in ('%04d%04d', '%04d0%04d'):
+                        if int(fmt % (ln[i], rv[i])) == int(oid[i]):
+                            rid = fmt % (ln[i], rv[i])
+                            break
+                ids.append(rid)
+            elif ln[i] > 0 and rv[i] > 0:
+                ids.append('%04d0%04d' % (ln[i], rv[i]))
+            elif m and n == 1:
+                ids.append('%04d0%04d' % (int(m.group(1)), int(m.group(2))))
+            elif ff[i] > 0 and ch[i] > 0:
+                ids.append('%04d0%04d' % (ff[i], ch[i]))
+            else:
+                ids.append('%04d0%04d' % (0, len(ids) + 1))
+        wd, el = get('rec_wdep'), get('rec_elev')
+        z = np.where(wd != 0, np.abs(wd), np.where(el != 0, np.abs(el), np.nan))
+        nox = (x == 0) & (y == 0)
+        xs.append(np.where(nox, np.nan, x))
+        ys.append(np.where(nox, np.nan, y))
+        zs.append(z)
+        traces.append(tr)
+        if len(paths) == 1 and os.path.isfile(_sidecar(p)):
+            with open(_sidecar(p)) as fh:
+                meta = json.load(fh)
+            side_ids = meta.pop('ids', None)
+            # modelled file: the exact ids (leading zeros, 8 or 9 digits)
+            if isinstance(side_ids, list) and len(side_ids) == n:
+                ids[-n:] = [str(s) for s in side_ids]
+    nt = min(t.shape[1] for t in traces)
+    traces = [t[:, :nt] for t in traces]               # common length
+    return dict(traces=np.vstack(traces).astype(np.float32),
+                ids=np.array(ids), x=np.concatenate(xs), y=np.concatenate(ys),
+                z=np.concatenate(zs), fs=float(fs), meta=meta)
+
+
+# ---------------------------------------------------------------------------
+# Beamforming (focused / near field): power map over a grid of candidate
+# source positions. For each frequency f and segment s, with U_i the
+# spectrum of receiver i (phase only, if normalised):
+#   B(g) = sum_i U_i exp(+i 2 pi f t_i(g)),  t_i(g) = |r_i - g| / c (3-D)
+#   P(g) = (|B|^2 - sum|U_i|^2) / ((sum|U_i|)^2 - sum|U_i|^2)
+# (Bartlett without the diagonal = autocorrelations), averaged over
+# segments and frequencies: 1 = all receivers in phase for a source at g.
+# It is the sum of every pair's cross-correlation read at the lag predicted
+# for g. Spatial aliasing: receivers more than lambda/2 = c/(2 f) apart
+# give grating lobes (false maxima).
+# ---------------------------------------------------------------------------
+def aliasFrequencies(x, y, c=1500.0):
+    """ (in-line spacing, f_alias in-line, line spacing or None, f_alias
+    between lines or None): above f_alias = c / (2 d) the receivers are
+    more than half a wavelength apart (spatial aliasing). """
+    d1 = medianSpacing(x, y)
+    d2 = lineSpacing(x, y)
+    if d2 is not None and d2 < 1.5 * d1:
+        d2 = None                           # not a line survey
+    return (d1, c / (2.0 * d1), d2, None if d2 is None else c / (2.0 * d2))
+
+
+def beamSpectra(traces, fs, fmin, fmax, seg_len, nfreq, mode='strong',
+                normalize=True, progress=None):
+    """ Spectra of the segments of every trace at the beamforming
+    frequencies: (freqs (F,), U (F, n, S) complex64), or None if cancelled.
+    mode 'strong': the nfreq strongest spectral peaks of the band (average
+    over receivers -- tones of a drill or a ship); 'uniform': nfreq
+    frequencies evenly spread over the band. normalize: phase only
+    (|U| = 1), so that every receiver weighs the same. """
+    traces = np.atleast_2d(traces)
+    n, nt = traces.shape
+    seg = min(max(int(seg_len * fs), 16), nt)
+    n_seg = max(nt // seg, 1)
+    f = np.fft.rfftfreq(seg, 1.0 / fs)
+    band = np.flatnonzero((f >= fmin) & (f <= fmax) & (f > 0))
+    if len(band) == 0:
+        raise ValueError("nenhuma frequencia na banda %.1f-%.1f Hz" % (fmin, fmax))
+    taper = np.hanning(seg).astype(np.float32)
+    total = 2 * n if mode == 'strong' else n
+
+    def segs(i):
+        u = traces[i, :n_seg * seg].reshape(n_seg, seg).astype(np.float32)
+        u = (u - u.mean(axis=1, keepdims=True)) * taper
+        return np.fft.rfft(u, axis=1)
+
+    if mode == 'strong':
+        power = np.zeros(len(f))
+        for i in range(n):
+            U = segs(i)
+            p = (np.abs(U) ** 2).mean(axis=0)
+            power += p / max(p[band].mean(), 1e-30)
+            if progress is not None and progress(i + 1, total) is False:
+                return None
+        pb = power[band]
+        # local maxima of the band, strongest first
+        peaks = [k for k in range(len(pb))
+                 if (k == 0 or pb[k] >= pb[k - 1]) and
+                    (k == len(pb) - 1 or pb[k] >= pb[k + 1])]
+        peaks.sort(key=lambda k: -pb[k])
+        pick = sorted(band[np.array(peaks[:nfreq], dtype=int)])
+    else:
+        idx = np.unique(np.round(np.linspace(0, len(band) - 1,
+                                             min(nfreq, len(band)))).astype(int))
+        pick = band[idx]
+    pick = np.asarray(pick, dtype=int)
+    out = np.empty((len(pick), n, n_seg), dtype=np.complex64)
+    for i in range(n):
+        U = segs(i)[:, pick].T                       # (F, S)
+        if normalize:
+            U = U / np.maximum(np.abs(U), 1e-30)
+        out[:, i, :] = U
+        if progress is not None and progress(total - n + i + 1, total) is False:
+            return None
+    return f[pick], out
+
+
+def beamform(x, y, z, freqs, U, xs, ys, c=1500.0, src_depth=10.0,
+             progress=None, chunk_elems=4000000):
+    """ Focused Bartlett power P (len(ys), len(xs)) on the grid xs, ys for
+    a source at depth src_depth (see the block comment above); None if
+    cancelled. U from beamSpectra. """
+    x, y, z = (np.asarray(a, dtype=float) for a in (x, y, z))
+    F, n, S = U.shape
+    gx, gy = np.meshgrid(np.asarray(xs, float), np.asarray(ys, float))
+    gx, gy = gx.ravel(), gy.ravel()
+    G = len(gx)
+    absU = np.abs(U)                                 # (F, n, S)
+    diag = (absU ** 2).sum(axis=1)                   # (F, S)
+    norm = absU.sum(axis=1) ** 2 - diag              # (F, S)
+    P = np.zeros(G)
+    dz2 = (z - src_depth) ** 2
+    step = max(1, chunk_elems // max(n, 1))
+    done, total = 0, G * F
+    for g0 in range(0, G, step):
+        g1 = min(G, g0 + step)
+        t = np.sqrt((gx[g0:g1, None] - x[None, :]) ** 2
+                    + (gy[g0:g1, None] - y[None, :]) ** 2 + dz2[None, :]) / c
+        acc = np.zeros(g1 - g0)
+        for k in range(F):
+            A = np.exp((2j * np.pi * freqs[k]) * t).astype(np.complex64)
+            B = A @ U[k]                             # (g, S)
+            pk = ((np.abs(B) ** 2 - diag[k][None, :])
+                  / np.maximum(norm[k][None, :], 1e-30)).mean(axis=1)
+            acc += pk
+            done += g1 - g0
+            if progress is not None and progress(done, total) is False:
+                return None
+        P[g0:g1] = acc / F
+    return P.reshape(len(ys), len(xs))
+
+
+def beamPeaks(P, xs, ys, npk=3, min_sep=None):
+    """ The npk highest local maxima of P: [(x, y, value)], at least
+    min_sep apart (default: 1/10 of the grid span). """
+    xs, ys = np.asarray(xs, float), np.asarray(ys, float)
+    if min_sep is None:
+        min_sep = 0.1 * max(xs[-1] - xs[0], ys[-1] - ys[0], 1.0)
+    from scipy.ndimage import maximum_filter
+    loc = (P == maximum_filter(P, size=3, mode='nearest'))
+    jj, ii = np.nonzero(loc)
+    order = np.argsort(-P[jj, ii])
+    out = []
+    for o in order:
+        px, py, v = xs[ii[o]], ys[jj[o]], float(P[jj[o], ii[o]])
+        if all(math.hypot(px - a, py - b) >= min_sep for a, b, _ in out):
+            out.append((float(px), float(py), v))
+            if len(out) >= npk:
+                break
+    return out
+
+
+_BEAM_RATE = None
+
+
+def beamRate():
+    """Measured grid-point x receiver x frequency updates per second (once
+    per session), for the time estimate."""
+    global _BEAM_RATE
+    if _BEAM_RATE is None:
+        import time
+        n, g, S = 256, 8000, 6
+        rng = np.random.default_rng(0)
+        x, y = rng.uniform(0, 5000, n), rng.uniform(0, 5000, n)
+        U = np.exp(1j * rng.uniform(0, 6.3, (2, n, S))).astype(np.complex64)
+        xs = np.linspace(0, 5000, 50)
+        ys = np.linspace(0, 5000, g // 50)
+        best = 0.0
+        for _ in range(2):                  # the first call warms up numpy
+            t0 = time.perf_counter()
+            beamform(x, y, np.zeros(n), np.array([10.0, 20.0]), U, xs, ys)
+            best = max(best, 2 * n * g / max(time.perf_counter() - t0, 1e-3))
+        _BEAM_RATE = best
+    return _BEAM_RATE

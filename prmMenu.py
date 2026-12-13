@@ -1,6 +1,12 @@
 import os
 import json
+import glob
+import math
+import shutil
+import tempfile
 import datetime
+
+import numpy as np
 
 from PyQt5.QtWidgets import (QMainWindow, QAction, QActionGroup, QMenu,
                              QToolButton,
@@ -9,29 +15,42 @@ from PyQt5.QtWidgets import (QMainWindow, QAction, QActionGroup, QMenu,
                              QDialog, QTextEdit, QPushButton, QListWidget,
                              QListWidgetItem, QAbstractItemView, QFormLayout,
                              QDoubleSpinBox, QSlider, QDialogButtonBox,
-                             QComboBox, QCheckBox, QInputDialog, QLineEdit)
-from PyQt5.QtGui import QIcon, QColor, QPixmap, QPainter, QPen, QFontMetrics
+                             QComboBox, QCheckBox, QInputDialog, QLineEdit,
+                             QProgressDialog, QApplication, QSpinBox)
+from PyQt5.QtGui import (QIcon, QColor, QPixmap, QPainter, QPen, QFontMetrics,
+                         QLinearGradient, QFont)
 from PyQt5.QtCore import (Qt, QUrl, QUrlQuery, QVariant, QSize, QPoint,
-                          QRectF, QEvent, QTimer)
+                          QRectF, QEvent, QTimer, QProcess)
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom, QgsMapToolPan,
+                      QgsMapToolEmitPoint,
                       QgsProjectionSelectionDialog)
 from qgis.core import (QgsProject, QgsVectorLayer,
                        QgsMarkerSymbol, QgsSingleSymbolRenderer,
                        QgsCoordinateReferenceSystem, QgsField, QgsFeature,
                        QgsGeometry, QgsPointXY, QgsSymbolLayerUtils,
                        QgsLineSymbol, QgsFillSymbol, QgsProviderRegistry,
-                       QgsMapLayerType, QgsWkbTypes)
+                       QgsMapLayerType, QgsWkbTypes, QgsRasterLayer,
+                       QgsRasterShader, QgsColorRampShader,
+                       QgsSingleBandPseudoColorRenderer, QgsVectorFileWriter,
+                       QgsCategorizedSymbolRenderer, QgsRendererCategory,
+                       QgsPalLayerSettings, QgsTextFormat,
+                       QgsTextBufferSettings, QgsVectorLayerSimpleLabeling,
+                       QgsMarkerLineSymbolLayer, QgsSimpleMarkerSymbolLayer,
+                       Qgis)
 
 from map_tool import MeasureTool, infoTool
 from map_panels import MovablePanel, DraggableLegend, clamp_to_parent
 import snapshots
+import seafloor
+import noise
+import vsg_plot
 import icons  # noqa: F401 -- registers the ":/icons/..." Qt resources
 
 # ---------------------------------------------------------------------------
 # PRM analysis -- map viewer derived from the OBN Design app.
 #
 # Two kinds of layers:
-#   - fixed ascii layers (LAYER_DEFS): PRM receivers (coord.txt) and OBN
+#   - fixed ascii layers (LAYER_DEFS): PRM receivers and OBN
 #     receivers, from Load layers > New ascii layers;
 #   - any number of GPKG/OGR layers, from Load layers > Input GPKG layers,
 #     each with a user-given name.
@@ -64,8 +83,8 @@ DEFAULT_CRS = "EPSG:31983"
 # Institution logo drawn in the bottom-left corner of the map canvas (same
 # idea as the PRIO logo in nodesqc); compiled into icons.py from coppe.png.
 LOGO_RESOURCE = ":/icons/coppe.png"
-TOOLBAR_ICON_SIZE = 36   # px (Qt default here was 25)
-LOGO_HEIGHT = 44
+TOOLBAR_ICON_SIZE = 48   # px (Qt default here was 25)
+LOGO_HEIGHT = 132   # 3x the original 44 px
 
 # Marker shapes offered in Layer Preferences: (QGIS name, label).
 MARKER_SHAPES = (
@@ -96,29 +115,111 @@ GPKG_FILTER = ("GeoPackage (*.gpkg);;"
 #   formats -- where it can be loaded from: 'txt' (Load layers > New ascii
 #              layers); GPKG goes through Input GPKG layers (any layer)
 #   group  -- a separator is put between groups in the Load layers menus
-#   txt_columns -- optional: fixed column layout of a header-less ascii
-#              file, as (name, type) pairs in file order -- first two
-#              must be x, y. Without it the .txt must have a header row.
+#   txt_layouts -- optional: accepted column layouts of a header-less
+#              ascii file, each a tuple of (name, type) pairs in file
+#              order (must include 'x' and 'y'); each line is read with
+#              the longest layout that fits its number of columns, and
+#              the fields not in that layout stay empty. Without it the
+#              .txt must have a header row.
+#   txt_split -- optional: {column: ((name, start, end, type), ...)} --
+#              extra attributes sliced out of a text column (0-based
+#              [start:end] character positions, end None = to the end,
+#              negative = from the end), e.g. line/node number
+#              from a combined id (left empty if the id is too short).
 #   crs_warning -- optional: before loading, remind which project CRS the
 #              coordinates will be read in (OK/Cancel)
 #   txt_datetime -- optional: (year, julian day, hour, min, sec) column
 #              names used to add a computed 'data_hora' attribute.
+# receivers ascii (no header), both PRM and OBN:
+#   ID X Y DEPTH ANO DIA(juliano) HORA MIN SEG
+# ID: first 4 digits = line, last 4 digits = node/receiver number (OBN:
+# 9 digits, digits 6-9; PRM: 8 digits, digits 5-8). Older layouts are
+# still read: ID X Y DEPTH (OBN) and X Y Z ANO DIA HORA MIN SEG (coord.txt).
+_RCV_DATE = (('ano', int), ('dia_juliano', int), ('hora', int),
+             ('min', int), ('seg', float))
+_RCV_LAYOUTS = (
+    (('id', str), ('x', float), ('y', float), ('depth', float)) + _RCV_DATE,
+    (('x', float), ('y', float), ('depth', float)) + _RCV_DATE,
+    (('id', str), ('x', float), ('y', float), ('depth', float)),
+)
+_RCV_COMMON = dict(icon=':/icons/nodes.png', size=3, opacity=1.0,
+                   formats=('txt',), group='receivers', crs_warning=True,
+                   txt_layouts=_RCV_LAYOUTS,
+                   txt_split={'id': (('line', 0, 4, int),
+                                     ('obn', -4, None, int))},
+                   txt_datetime=('ano', 'dia_juliano', 'hora', 'min', 'seg'))
 LAYER_DEFS = {
-    # coord.txt: x y z ANO DIA(juliano) HORA MIN SEG -- no header
-    'prm_receivers': dict(title='PRM receivers', icon=':/icons/nodes.png',
-                          shape='square', color='#00a000', size=3,
-                          opacity=1.0, formats=('txt',), group='receivers',
-                          crs_warning=True,
-                          txt_columns=(('x', float), ('y', float),
-                                       ('z', float), ('ano', int),
-                                       ('dia_juliano', int), ('hora', int),
-                                       ('min', int), ('seg', float)),
-                          txt_datetime=('ano', 'dia_juliano', 'hora',
-                                        'min', 'seg')),
-    'obn_receivers': dict(title='OBN receivers', icon=':/icons/nodes.png',
-                          shape='diamond', color='#ff8c00', size=3,
-                          opacity=1.0, formats=('txt',), group='receivers'),
+    'prm_receivers': dict(title='PRM receivers', shape='square',
+                          color='#00a000', **_RCV_COMMON),
+    'obn_receivers': dict(title='OBN receivers', shape='diamond',
+                          color='#ff8c00', **_RCV_COMMON),
 }
+
+# Computation > Batimetria (toolbar: Batimetria / Curvas de nivel): same
+# calculation as nodesqc's Fundo do Mar -- IDW grid of the Z of a receivers
+# layer, written as a raster AND contour lines (from the same grid) to
+# <Work Directory>/GPKG_out, shown as two layers per source (fixed keys
+# bathy_raster_<tag>/bathy_contour_<tag>: a new calculation replaces them).
+BATHY_SOURCES = {
+    'obn_receivers': dict(field='depth', tag='obn', name='OBN'),
+    'prm_receivers': dict(field='depth', tag='prm', name='PRM'),
+}
+BATHY_DIR = 'GPKG_out'
+BATHY_CONTOUR_COLOR = '#1f3a93'
+# per-source settings (persisted): None = automatic
+BATHY_DEFAULTS = dict(cell_size=None, palette=seafloor.DEFAULT_PALETTE_NAME,
+                      invert=False, vmin=None, vmax=None, color_interval=None,
+                      discrete=False, contour_interval=None,
+                      contour_ramp=False, contour_labels=False)
+BATHY_MAX_CELLS = 200000
+
+# Modelagem de Ruido (menu) and Computation > Direcao do ruido: a noise
+# source in the water column recorded by every OBN (noise.simulate, traces
+# in <Work Directory>/NOISE/*.cseis + .json; old RUIDO/*.npz still read) and
+# its direction from the asymmetry of the OBN pairs' cross-correlation
+# (noise.direction). Plots for SeaView go to NOISE/PLOT.
+NOISE_DIR = 'NOISE'
+NOISE_FILTER = "Ruido (*.cseis *.npz);;SeaSeis (*.cseis);;Todos os arquivos (*)"
+# receiver layers the noise can be modelled at (first = default) and used
+# to fill the X/Y/depth missing in a noise file
+NOISE_RECEIVERS = ('obn_receivers', 'prm_receivers')
+NOISE_DEFAULTS = dict(kind='drilling', x=None, y=None, depth=10.0, f0=8.0,
+                      fmin=5.0, fmax=80.0, duration=120.0, fs=250.0,
+                      c=1500.0, snr=0.0, ghost=True, last_file='',
+                      dir_fmin=None, dir_fmax=None, dir_c=None, seg_len=20.0,
+                      whiten=True, k=8, dmax=None, dir_src_depth=10.0,
+                      seaview='', plot_kind='traces', plot_line=None,
+                      plot_master=None, plot_maxlag=None,
+                      receivers='obn_receivers', beam_nfreq=16,
+                      beam_mode='strong', beam_phase=True, beam_margin=None,
+                      beam_cell=None,
+                      file_kind=None,
+                      vsg_masters='line', vsg_line=None, vsg_step=1,
+                      vsg_rcv='line', vsg_radius=5000.0, vsg_sym=False,
+                      vsg_maxlag=None,
+                      **{'ms_' + k: v for k, v in noise.MICRO_DEFAULTS.items()})
+# Modelagem de Ruido > VSGs por interferometria: NOISE/VSG/<file>/
+VSG_DIR = 'VSG'
+VSG_MICRO_C = 500.0       # default VSG velocity for microseism [m/s]
+VSG_MAX_FILE = 2e9          # bytes: one .cseis per line of virtual sources
+# Modelagem de Ruido > Gerar microssismo: traces in NOISE/MICROSSISMO
+MICRO_DIR = 'MICROSSISMO'
+# Gerar ruido (fonte pontual): NOISE/FONTE
+FONTE_DIR = 'FONTE'
+# noise dialogs: "Tipo de ruido" first, then the files of that kind
+# (newest first). Kinds from the 'kind' of the file's .json.
+NOISE_FILE_KINDS = (('drilling', 'Broca'), ('ship', 'Navio'),
+                    ('broadband', 'Banda larga'), ('tonal', 'Tonal'),
+                    ('microseism', 'Microssismo'),
+                    ('other', 'Outros / dados reais (sem .json)'))
+# Beamforming do ruido: rasters in NOISE/BeamForming
+BEAM_DIR = 'BeamForming'
+NOISE_BEAM_MAX_CELLS = 250000
+# velocity accepted in the noise dialogs: water (~1500 m/s) but also the
+# slow Scholte / fast seafloor waves of the microseism
+NOISE_C_RANGE = (100.0, 6000.0)
+NOISE_BEAM_PALETTE = 'Espectral (arco-iris)'
+NOISE_BEAM_DB_FLOOR = -20.0      # raster: dB relative to the peak
 
 HELP_HTML = """
 <h2>PRM analysis 1.0 -- Manual rapido</h2>
@@ -133,13 +234,629 @@ direito &gt; Renomear camada). Nome e estilo ficam lembrados para a
 proxima vez que o mesmo arquivo for carregado.</p>
 <p><b>Load layers > New ascii layers</b> (arquivo .txt delimitado por
 espacos/tabs) -- carrega <b>PRM receivers</b> e <b>OBN receivers</b>.
+Atalho na barra de ferramentas: o botao <b>R</b> azul (Receptores) -- clique
+(esquerdo ou direito) e escolha <b>Carregar OBN receivers</b> ou <b>Carregar
+PRM receivers</b>. O dialogo abre na <b>Work Directory</b> ja com o arquivo
+selecionado: o carregado antes para essa camada ou, se nao houver, o .txt da
+pasta cujo nome contem <code>obn</code> (ou <code>prm</code>) e
+<code>rec</code> (ex.: <code>OBN_receivers.txt</code>).
 Formato esperado do .txt:</p>
 <ul>
-<li><b>OBN receivers</b>: com cabecalho, colunas <code>x y s l</code>
-(X, Y, station, line) -- ver <code>nodes.txt</code>.</li>
-<li><b>PRM receivers</b> (coord.txt, sem cabecalho): colunas <code>x y z ANO
-DIA HORA MIN SEG</code> (DIA = dia juliano). O Info mostra tambem a
-<code>data_hora</code> calculada.</li>
+<li><b>PRM receivers</b> e <b>OBN receivers</b> usam o mesmo formato (sem
+cabecalho), 9 colunas: <code>ID X Y PROFUNDIDADE ANO DIA HORA MIN SEG</code>
+(DIA = dia juliano). No ID, os <b>4 primeiros</b> digitos sao o numero da
+<b>linha</b> e os <b>4 ultimos</b> o numero do <b>node</b>/receptor: OBN com 9
+digitos (ex.: <code>1001X0025</code> -&gt; linha 1001, node 25), PRM com 8
+(ex.: <code>10100011</code> -&gt; linha 1010, receptor 11). O Info mostra id, line, obn, depth, a data e a
+<code>data_hora</code> calculada (ex.: <code>2026 118 16 0 0</code> -&gt;
+2026-04-28 16:00:00).</li>
+<li>Formatos antigos continuam aceitos, linha a linha: <code>ID X Y
+PROFUNDIDADE</code> (sem data) e <code>X Y Z ANO DIA HORA MIN SEG</code> (o
+coord.txt antigo, sem ID). Os campos que faltam ficam vazios.</li>
+</ul>
+<p><b>Batimetria</b> (icone na barra, Ctrl+9, ou Computation) -- pergunta a
+camada (<b>OBN receivers</b>, campo depth, ou <b>PRM receivers</b>, campo depth)
+e faz o mesmo calculo do Fundo do Mar do nodesqc: interpola (IDW, 12
+vizinhos, peso 1/d&sup2;) os valores numa grade regular e gera, da MESMA
+grade, um <b>raster</b> e as <b>curvas de nivel</b> (marching squares), como
+camadas separadas no Layer Order, salvas em
+<code>GPKG_out/batimetria_obn.gpkg</code> / <code>_contour.gpkg</code> (ou
+<code>batimetria_prm...</code>) na Work Directory. Calcular de novo substitui o
+resultado anterior daquela camada.</p>
+<p><b>Curvas de nivel</b> (icone na barra, Ctrl+0) -- escolhe o raster de
+batimetria e abre o dialogo das curvas: equidistancia (automatica =
+variacao/10, ou fixa), cor unica ou pela escala de cores do raster, largura
+e rotulos com o valor; <b>Calcular</b> refaz as curvas a partir do raster (sem
+refazer o IDW).</p>
+<p>No <b>Layer Order</b>, duplo clique ou botao direito no raster abre a
+<b>Escala de cores / intervalos</b>: paleta, inverter, intervalo de valores
+(automatico ou min/max fixos), uma cor a cada N m, classes (faixas sem
+degrade), opacidade e tamanho da celula (mudar a celula recalcula a
+batimetria). Nas curvas abre o dialogo de curvas acima. As escolhas ficam
+guardadas por camada de origem. O Info sobre o raster mostra o valor
+interpolado.</p>
+<h3>Modelagem de Ruido</h3>
+<p>Simula uma fonte de ruido continua na lamina d'agua (sonda de perfuracao,
+navio, bomba...) gravada por todos os OBNs e estima de onde ela vem pela
+<b>assimetria da correlacao cruzada</b> entre pares de OBNs (interferometria
+de ruido). Fluxo de trabalho:</p>
+<ol>
+<li>carregue a camada <b>OBN receivers</b> e/ou <b>PRM receivers</b>
+(posicao e profundidade de cada receptor);</li>
+<li><b>Modelagem de Ruido &gt; Gerar ruido</b> -- escolha em
+<b>Receptores</b> onde o ruido e gravado (OBN receivers ou PRM receivers) e
+gere os tracos (<code>NOISE/FONTE/ruido_&lt;tipo&gt;_*.cseis</code>; nas posicoes do
+PRM, <code>NOISE/FONTE/ruido_prm_&lt;tipo&gt;_*.cseis</code>). Tudo o que segue
+(direcao, plot, QC) vale igual para os dois; onde o texto diz OBN, leia
+"receptor". Um PRM sem ID (coord.txt antigo) recebe o id
+<code>0000P&lt;n&gt;</code> (linha 0, node = posicao no arquivo);</li>
+<li><b>Computation &gt; Direcao do ruido</b> -- setas por OBN, azimute e
+posicao estimada no mapa;</li>
+<li><b>Computation &gt; Beamforming do ruido</b> -- mapa de potencia das
+posicoes possiveis da fonte (mais resolucao, separa fontes; cuidado com
+aliasing e tempo de calculo);</li>
+<li><b>Plotar ruido</b> (icone na barra) -- tracos e correlacoes no SeaView e
+o grafico de QC da assimetria.</li>
+</ol>
+<p>Ruido ambiente do swell (microssismo, sem fonte pontual):
+<b>Modelagem de Ruido &gt; Gerar microssismo</b> (ver abaixo).</p>
+<p><b>Escolha do arquivo</b> (Plotar ruido, Direcao, Beamforming e VSG):
+primeiro o <b>Tipo de ruido</b> (Broca, Navio, Banda larga, Tonal,
+Microssismo; entre parenteses quantos arquivos ha), depois o <b>Arquivo</b>
+-- so os daquele tipo, do mais novo para o mais antigo, com data/hora,
+receptores (OBN/PRM) e os parametros principais (fonte e banda, ou Tp/Hs/
+angulo do microssismo). O tipo vem do <code>.json</code> de cada arquivo;
+<code>.cseis</code> sem <code>.json</code> (dados reais) aparecem em
+<b>Outros</b>. O botao <b>...</b> continua escolhendo qualquer arquivo (ou
+varios .cseis). Pastas: <code>NOISE/FONTE</code> (fonte pontual),
+<code>NOISE/MICROSSISMO</code>, <code>NOISE/VSG</code>,
+<code>NOISE/BeamForming</code> e <code>NOISE/PLOT</code>.</p>
+<p><b>Linha no mapa</b> (Plotar ruido e VSG): ao escolher a linha, os seus
+receptores aparecem no mapa (camada <b>Linha N -- k OBNs/PRMs</b>, circulos
+magenta; o Info mostra id, linha, receptor e profundidade). No Plotar ruido,
+nos modos de correlacao e QC, o <b>receptor mestre</b> aparece como estrela
+amarela; no VSG (fontes virtuais de uma linha), as <b>fontes virtuais</b>
+aparecem como estrelas verdes (uma a cada N). Com <b>Todas</b> as linhas a
+camada sai do mapa.</p>
+
+<h4>Gerar ruido</h4>
+<p><b>Modelagem de Ruido &gt; Gerar ruido</b> (ou <b>clicar a fonte no
+mapa</b>) -- parametros:</p>
+<ul>
+<li><b>Tipo de ruido</b> -- ver "Tipos de ruido e espectro" abaixo;</li>
+<li><b>X, Y, profundidade</b> da fonte (o dialogo mostra a lamina d'agua do
+OBN mais proximo, para a fonte nao ficar abaixo do fundo);</li>
+<li><b>f0</b> -- frequencia fundamental das linhas tonais (broca, tonal) ou
+taxa de pa do helice (navio);</li>
+<li><b>Banda</b> fmin-fmax -- todo o sinal e filtrado nela;</li>
+<li><b>Duracao</b> e <b>amostragem</b> -- quanto mais longo, mais janelas
+para empilhar a correlacao e mais estavel a direcao (120 s com janelas de
+20 s = 6 janelas); o dialogo estima a memoria;</li>
+<li><b>Velocidade do som</b> c (agua homogenea);</li>
+<li><b>SNR</b> -- ruido local independente somado a cada OBN (razao RMS
+sinal/ruido em dB; 0 dB = mesma energia; valores negativos = ruido da fonte
+abaixo do ruido local);</li>
+<li><b>Ghost</b> -- reflexao na superficie do mar.</li>
+</ul>
+<p>Propagacao: cada OBN recebe o sinal da fonte atrasado de r/c e atenuado
+por 1/r (r = distancia 3D fonte-OBN). Com o ghost, soma-se a fonte-imagem
+(acima da superficie, na mesma profundidade, coeficiente de reflexao -1).
+Nao ha reflexao no fundo nem variacao de velocidade com a profundidade.
+Os tracos (hidrofone, pressao) vao para
+<code>NOISE/FONTE/ruido_&lt;tipo&gt;_&lt;data&gt;.cseis</code> na Work Directory
+(formato SeaSeis, abre direto no SeaView), com um
+<code>.json</code> de mesmo nome guardando os parametros da modelagem
+(tipo, fonte, banda, c...), e a fonte aparece no mapa (estrela vermelha).
+Cabecalhos de cada traco: <code>ffid</code>/<code>linenum</code> = linha,
+<code>chan</code>/<code>rcv</code> = OBN, <code>obn_id</code> = id do OBN,
+<code>rec_x</code>/<code>rec_y</code>/<code>rec_wdep</code> = posicao e
+profundidade do OBN, <code>sou_x</code>/<code>sou_y</code>/<code>sou_z</code>
+= posicao e profundidade da fonte, <code>offset</code> = distancia
+horizontal fonte-OBN.</p>
+
+<h4>Tipos de ruido e espectro</h4>
+<ul>
+<li><b>Broca de perfuracao</b> -- soma de:
+  <ol>
+  <li>uma <b>serie harmonica</b>: senoides em f0, 2&middot;f0, 3&middot;f0...
+  ate fmax, com amplitude caindo como 1/&radic;k (k = numero do
+  harmonico);</li>
+  <li>um <b>ruido de banda larga</b> filtrado na banda -- o "chao" entre os
+  picos;</li>
+  <li>uma <b>modulacao de amplitude</b> de 20 % em f0/4, imitando a
+  rotacao.</li>
+  </ol>
+  No espectro aparece <b>um pico a cada f0</b> (com f0 = 8 Hz: 8, 16, 24,
+  32 Hz...) com picos laterais pequenos a &plusmn;f0/4 de cada um (efeito da
+  modulacao). A frequencia de cada linha varia devagar e ao acaso (~0,2 %),
+  porque maquina nenhuma gira perfeitamente estavel -- por isso os picos tem
+  alguma largura, maior nos harmonicos altos.</li>
+<li><b>Navio / helice</b> -- cavitacao (ruido 1/f, "rosa") modulada em
+amplitude pela taxa de pa f0, mais harmonicos de f0 ate 12&middot;f0.</li>
+<li><b>Banda larga</b> -- ruido branco filtrado na banda, sem picos.</li>
+<li><b>Gerador / bomba (tonal puro)</b> -- so a serie harmonica (amplitude
+1/k, variacao de frequencia minima), sem banda larga.</li>
+</ul>
+<p><b>Na vida real</b>, uma sonda ou navio-sonda tem exatamente esse tipo de
+espectro -- linhas tonais com harmonicos sobre um fundo de banda larga --
+vindas da rotacao da coluna/broca (alguns Hz), das bombas de lama
+(golpes por minuto), dos geradores a diesel (ex.: 1800 rpm = 30 Hz, mais a
+frequencia de ignicao dos cilindros) e dos thrusters do posicionamento
+dinamico (frequencia de pa). O f0 = 8 Hz padrao e so um exemplo, nao um valor
+medido: com o espectro de uma sonda real ajuste f0 e a banda para ficar
+parecido. Para conferir, gere com outro f0 (os picos mudam de espacamento)
+ou com banda larga (os picos somem).</p>
+<p>O <b>ghost</b> tambem deixa uma marca periodica no espectro, mas sao
+<b>vales</b> (notches), nao picos: em multiplos de ~c/(2 &middot;
+profundidade da fonte) -- com a fonte a 10 m, a cada ~75 Hz.</p>
+
+<h4>VSGs por interferometria</h4>
+<p><b>Botao VSG</b> (verde, na barra; Ctrl+G) ou <b>Modelagem de Ruido &gt;
+VSGs por interferometria</b>. Cada receptor escolhido vira uma <b>fonte
+virtual</b> A: as correlacoes empilhadas &Ccirc;<sub>AB</sub>(&tau;) com os
+receptores B formam o seu <b>registro de tiro virtual</b> (virtual shot
+gather, VSG). Na matriz de correlacoes C<sub>ij</sub> (referencia i, receptor
+j), uma linha (i fixo) e um VSG e uma coluna (j fixo) e um CRG virtual. Com
+iluminacao favoravel, &Ccirc;<sub>AB</sub>(&tau;) &prop; [G(B, A, &tau;) +
+G(B, A, -&tau;)] * S(&tau;) (eq. 16): estimativa da resposta entre os
+receptores, nao um tiro impulsivo; a assimetria causal/nao causal informa a
+direcao das fontes efetivas. Dispersao dos VSGs: D(&omega;, c) por
+phase-shift stacking (eq. 17).</p>
+<ul>
+<li><b>Fontes virtuais</b>: os receptores de uma linha ou de todas, um a cada
+N (N = 1: todos).</li>
+<li><b>Receptores do VSG</b>: os da mesma linha (offset com sinal: negativo
+para numeros menores) ou todos dentro de um raio (offset = distancia; o
+cabecalho <code>azim</code> da o azimute fonte virtual -&gt; receptor).</li>
+<li><b>Banda, janela, branqueamento</b>: como na Direcao do ruido. A
+<b>velocidade</b> deve ser a da onda mais lenta que se quer ver (ex.:
+Scholte), pois define o atraso maximo automatico = maior distancia/c +
+0,5 s. <b>Simetrizar</b>: media dos lados causal e nao causal (so atrasos
+&tau; &gt;= 0), util com ruido pouco direcional.</li>
+</ul>
+<p>Os espectros de cada receptor sao calculados uma vez so e reaproveitados
+em todos os pares. Antes de calcular, o dialogo mostra o numero de fontes
+virtuais, de tracos e o tamanho (todas as linhas com raio grande pode
+chegar a dezenas de GB: use uma fonte a cada N). Saida:
+<code>NOISE/VSG/&lt;arquivo de ruido&gt;/VSG_L&lt;linha&gt;.cseis</code> (um
+arquivo por linha de fontes virtuais; <code>_sim</code> se simetrizado) e
+<code>vsg_params.json</code> com os parametros. Cabecalhos:
+<code>vsg</code> = id do receptor de referencia A (4 primeiros digitos =
+linha, 4 ultimos = receptor; identifica o VSG, para ordenar/selecionar no
+SeaView), <code>ffid</code>/<code>source</code> = receptor da fonte virtual,
+<code>sou_line</code> = sua linha, <code>sou_x/sou_y</code> = sua posicao,
+<code>chan</code>/<code>rcv</code>/<code>linenum</code> = receptor,
+<code>offset</code>, <code>azim</code>, <code>delay_time</code> = atraso do
+primeiro sample (ms, negativo).</p>
+<h4>Plotar VSG e dispersao D(f, c)</h4>
+<p><b>Botao VSG com estrela</b> (Ctrl+Shift+G) ou <b>Modelagem de Ruido &gt;
+Plotar VSG</b>. Escolha a pasta de VSGs ja calculados (NOISE/VSG/&lt;arquivo
+de ruido&gt;; se houver uma so, vai direto): as fontes virtuais aparecem no
+mapa (estrelas verdes) e o cursor vira uma cruz. <b>Clique no receptor de
+referencia A</b>: abre a janela com o seu VSG, &Ccirc;<sub>AB</sub>(&tau;)
+para os receptores B (eixo x = offset, &tau; para baixo). <b>VSG</b>: padrao
+so o lado <b>causal</b> (&tau; &gt;= 0); opcoes nao causal (invertido no
+tempo), media dos dois lados ou completo (-&tau; a +&tau;). No mapa aparecem
+a fonte virtual (estrela amarela) e os receptores do VSG (magenta). Com a
+feicao <i>Linha(s) do microssismo</i> no mapa, basta clicar em qualquer
+ponto da linha laranja: a fonte virtual e o receptor dessa linha mais
+proximo do clique (se a linha nao tiver VSG no conjunto, a barra de status
+avisa). Cada novo clique troca o VSG; as setas e a
+lista da janela tambem. Volte ao Pan para sair do modo de clique.</p>
+<ul>
+<li><b>Exibicao</b>: densidade ou wiggle, normalizado por traco, clip em
+percentil, |&tau;| maximo e filtro passa-banda opcional.</li>
+<li><b>Dispersao D(f, c)</b>: phase-shift stacking (Park et al. 1998; eq. 17
+do artigo), D(&omega;, c) = |&Sigma;<sub>j</sub> U(&omega;, x<sub>j</sub>) /
+(|U(&omega;, x<sub>j</sub>)| + &epsilon;) exp(i&omega;x<sub>j</sub>/c)|,
+x<sub>j</sub> = |offset|, normalizada por frequencia (mostra a cinematica dos
+ramos, nao as amplitudes relativas). <b>Lado</b>: causal (propagacao
+saindo de A), nao causal (invertido no tempo) ou a media dos dois; com
+ruido direcional os lados diferem. <b>Offsets</b>: todos, so positivos ou so
+negativos (um lado da linha). <b>Empilhar as fontes da linha</b>: soma as
+imagens D(f, c) normalizadas de todas as fontes virtuais da linha -- mais
+SNR, ramos mais nitidos (as imagens ficam em cache: trocar a fonte nao
+recalcula).</li>
+<li><b>Sobrepor</b>: cortes f<sub>n</sub> dos modos guiados (eq. 10, com h,
+&alpha;<sub>w</sub> e &alpha;<sub>b</sub> do arquivo de ruido, ou h dos
+receptores e &alpha;<sub>b</sub> = 2150 m/s), &alpha;<sub>w</sub>,
+&alpha;<sub>b</sub>, os pontos da tabela c<sub>Sch</sub> e a reta de
+<b>aliasing espacial</b> c = 2 f &Delta;x: abaixo dela os ramos sao aliasing
+(como os ramos crescentes da Figura 5 do artigo).</li>
+<li><b>Abrir no SeaView</b>: grava so este VSG em
+<code>NOISE/PLOT/&lt;pasta&gt;_VSG_L&lt;linha&gt;_R&lt;receptor&gt;.cseis</code>.</li>
+</ul>
+<p><b>Resolucao de D(f, c)</b>: em frequencia ~1/&tau;<sub>max</sub> (VSGs
+com atraso maximo curto, ex. 4 s, dao df ~ 0,25 Hz e nao resolvem a
+Scholte); em numero de onda ~1/L, com L = abertura dos offsets usados
+(&Delta;c/c ~ c/(f L)): uma referencia na <b>ponta da linha</b> da L = todo
+o comprimento (11 km na linha 1281), uma no meio so metade. O SNR depende do
+tempo empilhado: o artigo usa 600 min do dia 045; um microssismo modelado
+de 3 min tem poucas janelas -- gere 30-60 min ou empilhe as fontes. Para
+microssismo o VSG usa por padrao c = 500 m/s no atraso maximo automatico
+(maior distancia/c), suficiente para a Scholte; para a banda abaixo de
+0,5 Hz use tambem janela de correlacao longa (60 s ou mais).</p>
+
+<h4>Microssismo (swell na superficie)</h4>
+<p><i>Nomenclatura do artigo do grupo (Microssismos em aguas profundas como
+fonte para interferometria OBN, EAGE/NSG): f, T = frequencia e periodo das
+ondas do mar; f<sub>s</sub> = 2f = frequencia do microssismo; &delta; =
+desvio da oposicao entre os dois trens; K = numero de onda horizontal;
+c = &omega;<sub>s</sub>/K; h = lamina d'agua; &alpha;<sub>w</sub>,
+&rho; = velocidade e densidade da agua; &alpha;<sub>b</sub> = velocidade
+compressional efetiva do fundo; c<sub>Sch</sub>, K<sub>Sch</sub> = Scholte
+(modo fundamental); c<sub>n</sub>, K<sub>n</sub>, f<sub>n</sub> = modo
+acustico guiado n e seu corte; &gamma; = taxa de decaimento vertical na
+agua; E<sub>dir,Sch</sub> = acoplamento direto (energia) da fonte a
+Scholte. Numeros de equacao (eq. n) = os do artigo.</i></p>
+<p><b>Modelagem de Ruido &gt; Gerar microssismo</b>. Ruido ambiente gerado
+na superficie do mar, que chega a malha como soma de ondas planas, para
+testar a interferometria (VSGs, imagens de dispersao, separacao de modos).
+Os padroes (<b>Padroes (Mero)</b>) reproduzem a linha 1281 de Mero no dia
+juliano 045/2018: h ~ 2 km, &alpha;<sub>b</sub> = 2150 m/s, swell de T = 12 s
+(f<sub>s</sub> = 0,17 Hz), modos guiados chegando de <b>WNW</b> e Scholte
+por conversao chegando de <b>ESE</b>. A imagem de dispersao resultante tem
+o ramo Scholte lento (0,1-0,45 Hz) e os ramos rapidos dos modos guiados
+(1500-2400 m/s) a partir de f<sub>1</sub> ~ 0,27, f<sub>2</sub> ~ 0,8,
+f<sub>3</sub> ~ 1,3, f<sub>4</sub> ~ 1,9 Hz.</p>
+<p><b>Linhas</b> -- modela so as linhas de receptores digitadas
+(<code>1281</code>, <code>1281, 1301</code> ou <code>1281-1301</code>; vazio =
+todas). Com uma linha (~20-25 PRMs) o registro pode ser muito mais longo
+(30-60 min ou mais, em segundos de calculo), que e o que aproxima a imagem
+D(f, c) dos 600 min empilhados no artigo; o arquivo leva a linha no nome
+(<code>microssismo_prm_L1281_...</code>) e no <code>.json</code>.
+<b>Mapa...</b> (ou o menu <b>Gerar microssismo -- clicar a linha no
+mapa</b>) fecha o dialogo, guarda os valores e espera um clique num
+receptor: o dialogo volta com a linha dele; <b>Ctrl+clique</b> soma a linha
+as ja escritas (ou tira, se ja estiver). A linha escolhida vira uma
+<b>feicao no mapa</b> (camada <i>Linha(s) do microssismo</i>, laranja, com
+linha, receptores e comprimento), refeita ao gerar e ao abrir o Plotar VSG
+desse ruido; e nela que se escolhe a fonte virtual do VSG.</p>
+<ul>
+<li><b>Fonte</b> -- microssismo de frequencia dupla, f<sub>s</sub> = 2f
+(Longuet-Higgins; eq. 3), de trens opostos: amplitude ~ Hs1 x Hs2 x fator
+do desvio &delta; da oposicao (angulo entre os swells = &pi; - &delta;;
+maximo em &delta; = 0); primario opcional em f<sub>s</sub> = f; e o <b>mar
+local</b> (vento, ondas curtas), banda larga (padrao 0,5-3 Hz,
+~f<sub>s</sub><sup>-q</sup>) com nivel em dB relativo ao pico do swell. Como
+no espectrograma de Mero: energia de 0,7-2 Hz (modos guiados)
+persistente, e abaixo de 0,5 Hz (Scholte) so em episodios de swell longo
+(dia calmo = swell fraco + mar local). O modelo nao limita K: como no
+artigo (eqs. 5-6), a fonte contem os numeros de onda de todos os modos, e
+o que decide e o acoplamento de cada modo.</li>
+<li><b>Direcoes</b> -- lobulos nas direcoes dos dois swells (swell 1 de onde
+vem; swell 2 = swell 1 + angulo), largura = espalhamento direcional, pesos
+Hs1&sup2; e Hs2&sup2;, mais uma fracao isotropica.</li>
+<li><b>Modos acusticos guiados</b> (c &gt; &alpha;<sub>w</sub>, pressao
+oscilatoria em toda a coluna, eq. 8) -- guia de Pekeris: o modo n existe
+acima do corte f<sub>n</sub> (eq. 10), com c<sub>n</sub> de
+&alpha;<sub>b</sub> (no corte) a &alpha;<sub>w</sub>. Excitados diretamente
+pela fonte. Numero de modos <b>automatico</b> = todos com f<sub>n</sub> &lt;
+fmax.</li>
+<li><b>Scholte direta</b> (c<sub>Sch</sub> &lt; &alpha;<sub>w</sub>,
+evanescente na agua, eq. 9) -- a fonte na superficie a excita com
+E<sub>dir,Sch</sub> &prop; e<sup>-2&gamma;h</sup> (eq. 11; Tabela 2:
+2x10<sup>-1</sup> em 0,17 Hz, 9x10<sup>-7</sup> em 0,4 Hz para h = 2 km).
+c<sub>Sch</sub>(f<sub>s</sub>) vem de uma <b>tabela f<sub>s</sub>:c<sub>Sch</sub></b>
+(padrao: Tabela 2 da linha 1281, mais 1400 m/s em 0,10 Hz e 650 m/s em
+1 Hz) ou do modelo Vs(z).</li>
+<li><b>Scholte por conversao</b> -- modos guiados convertidos em Scholte numa
+heterogeneidade lateral (&Delta;K = |K<sub>Sch</sub> - K<sub>n</sub>|,
+eq. 12): sem a perda e<sup>-&gamma;h</sup>, presente acima de f<sub>1</sub>,
+chegando de uma direcao propria (padrao ESE = 112,5 graus, nivel 0,5; nivel
+0 = desligada).</li>
+<li><b>Reverberacao vertical</b> (opcional, desligada) -- a componente K = 0
+da fonte (c &rarr; &infin;, pre-critica), ressoando entre a superficie e o
+fundo com a lamina h de <b>cada no</b>.</li>
+<li>Cada direcao e cada tipo de onda tem um espectro aleatorio independente
+(campo estacionario), mais o ruido local de cada receptor (SNR).</li>
+</ul>
+<p align="center"><img src=":/icons/help_microssismo.png"><br>
+<i>(a) geracao pelos trens opostos, modos guiados na coluna d'agua e
+Scholte no fundo; (b) espectro da fonte (swell para varios angulos + mar
+local); (c) c<sub>n</sub>, c<sub>Sch</sub> e E<sub>dir,Sch</sub> (padroes de
+Mero).</i></p>
+<p><b>Equacoes do modelo</b> (noise.simulateMicroseism):</p>
+<p>Registro do receptor A (transformada inversa do espectro, mais o ruido
+local e<sub>A</sub>):<br>
+<code>u<sub>A</sub>(t) = F<sup>-1</sup>[U<sub>A</sub>(&omega;<sub>s</sub>)] + e<sub>A</sub>(t)</code><br>
+<code>U<sub>A</sub>(&omega;<sub>s</sub>) = &Sigma;<sub>m</sub> &Sigma;<sub>k</sub>
+S(f<sub>s</sub>) a<sub>m</sub>(f<sub>s</sub>) b<sub>m</sub>(f<sub>s</sub>, h<sub>A</sub>)
+&radic;w<sub>m,k</sub> &xi;<sub>m,k</sub>(f<sub>s</sub>)
+exp(-i K<sub>m</sub>(f<sub>s</sub>) e<sub>k</sub>&middot;x<sub>A</sub>)</code><br>
+m = tipo de onda (modos guiados n = 1..N, Scholte direta, Scholte
+convertida, reverberacao vertical); k = azimute de chegada (72);
+x<sub>A</sub> = posicao do receptor relativa ao centro da malha;
+h<sub>A</sub> = lamina no receptor; e<sub>k</sub> = direcao de propagacao;
+K<sub>m</sub> = &omega;<sub>s</sub>/c<sub>m</sub>(f<sub>s</sub>);
+b<sub>m</sub> = fator por receptor (1, e<sup>-&gamma;h<sub>A</sub></sup>
+da Scholte direta ou o filtro da reverberacao vertical); &xi; = complexo
+gaussiano aleatorio; e<sub>A</sub> com RMS = RMS do microssismo /
+10<sup>SNR/20</sup>.</p>
+<p>Espectro da fonte (frequencia dupla + primario + mar local):<br>
+<code>S(f<sub>s</sub>) = Hs1 Hs2 O(&delta;) G(f<sub>s</sub>; 2/T) + p (Hs1&sup2; + Hs2&sup2;)/2 G(f<sub>s</sub>; 1/T)
++ S<sub>ref</sub> 10<sup>L/20</sup> (f<sub>s</sub>/f<sub>L1</sub>)<sup>-q</sup> W(f<sub>s</sub>; f<sub>L1</sub>, f<sub>L2</sub>)</code><br>
+<code>O(&delta;) = 0,05 + 0,95 ((1 + cos &delta;)/2)&sup2;</code>,
+<code>G(f<sub>s</sub>; f<sub>0</sub>) = exp(-&frac12; ((f<sub>s</sub> - f<sub>0</sub>)/(0,2 f<sub>0</sub>))&sup2;)</code>;
+S<sub>ref</sub> = pico do swell; L = nivel do mar local (dB); q =
+inclinacao; W = 1 na banda f<sub>L1</sub>-f<sub>L2</sub> com rampas
+cosseno.</p>
+<p>Direcoes (lobulos de von Mises de largura &sigma; mais a fracao
+isotropica):<br>
+<code>w<sub>k</sub> = (1 - iso) [Hs1&sup2; V(&phi;<sub>k</sub>; &theta;1) +
+Hs2&sup2; V(&phi;<sub>k</sub>; &theta;1 + &pi; - &delta;)] / soma + iso/K<sub>az</sub></code>,
+&nbsp; <code>V &prop; exp([cos(&phi; - &theta;) - 1]/&sigma;&sup2;)</code>.
+A Scholte convertida usa um lobulo so, na sua direcao.</p>
+<p>Modos guiados (Pekeris: superficie livre sobre fundo fluido
+&alpha;<sub>b</sub>, &rho;<sub>b</sub>):<br>
+<code>tan(k<sub>z</sub>h) = -(&rho;<sub>b</sub>/&rho;) k<sub>z</sub>/&eta;</code>,
+&nbsp; <code>k<sub>z</sub> = &radic;(&omega;<sub>s</sub>&sup2;/&alpha;<sub>w</sub>&sup2; - K<sub>n</sub>&sup2;)</code> (eq. 8),
+&nbsp; <code>&eta; = &radic;(K<sub>n</sub>&sup2; - &omega;<sub>s</sub>&sup2;/&alpha;<sub>b</sub>&sup2;)</code><br>
+modo n: raiz com k<sub>z</sub>h entre (n - &frac12;)&pi; e n&pi; (bissecao);
+c<sub>n</sub> = &omega;<sub>s</sub>/K<sub>n</sub>; amplitude a<sub>n</sub> =
+peso &times; |sin k<sub>z</sub>h|; corte (eq. 10)
+<code>f<sub>n</sub> = (2n - 1) &alpha;<sub>w</sub> / (4h &radic;(1 - &alpha;<sub>w</sub>&sup2;/&alpha;<sub>b</sub>&sup2;))</code>.</p>
+<p>Scholte: c<sub>Sch</sub>(f<sub>s</sub>) interpolada (em log f<sub>s</sub>)
+na tabela, ou <code>c<sub>Sch</sub> = 0,9 Vs(&lambda;/3) = 0,9 Vs<sub>0</sub> / (1 - 0,3 g<sub>Vs</sub>/f<sub>s</sub>)</code>
+(limitada a [0,9 Vs<sub>0</sub>, 0,9 Vs<sub>max</sub>]). Acoplamento direto
+(eqs. 9 e 11):<br>
+<code>b = e<sup>-&gamma;h<sub>A</sub></sup></code>, &nbsp;
+<code>&gamma; = &omega;<sub>s</sub> &radic;(1/c<sub>Sch</sub>&sup2; - 1/&alpha;<sub>w</sub>&sup2;)</code>,
+&nbsp; <code>E<sub>dir,Sch</sub> = b&sup2; = e<sup>-2&gamma;h</sup></code>.
+Scholte convertida: amplitude = nivel &times; &frac12;[1 +
+tanh((f<sub>s</sub> - f<sub>1</sub>)/(0,1 f<sub>1</sub>))], sem
+e<sup>-&gamma;h</sup>.</p>
+<p>Reverberacao vertical (velocidade aparente alta, filtro em cada
+receptor):<br>
+<code>b = (1 + R<sub>b</sub>) / (1 + R<sub>b</sub> exp(-i 4&pi; f<sub>s</sub> h<sub>A</sub> / &alpha;<sub>w</sub>))</code>,
+&nbsp; <code>R<sub>b</sub> = (&rho;<sub>b</sub>&alpha;<sub>b</sub> - &rho;&alpha;<sub>w</sub>) /
+(&rho;<sub>b</sub>&alpha;<sub>b</sub> + &rho;&alpha;<sub>w</sub>)</code>:
+picos a cada &alpha;<sub>w</sub>/(2h), multiplas a cada 2h/&alpha;<sub>w</sub>.</p>
+<p><b>De onde vem o modelo.</b> A fisica segue o artigo do grupo (secoes 2 e
+3: fonte de segunda ordem, regimes oscilatorio/evanescente, cortes dos
+modos guiados, acoplamento direto da Scholte e conversao de modos), com
+base em Longuet-Higgins (1950), Ardhuin et al. (2011, 2015), Farra et al.
+(2016), Pekeris (1948) e Jensen et al. (<i>Computational Ocean
+Acoustics</i>); o campo de ruido como soma de ondas planas aleatorias segue
+os testes de interferometria (Wapenaar 2004; Snieder 2004; Tsai 2009).
+<b>Simplificacoes proprias</b>: a forma de O(&delta;), picos gaussianos de
+largura 20% (em vez de JONSWAP), o mar local como f<sub>s</sub><sup>-q</sup>
+numa banda, lobulos de von Mises, a regra 0,9 Vs(&lambda;/3) quando nao se
+usa a tabela, a amplitude |sin k<sub>z</sub>h| dos modos, a conversao como
+uma fonte de Scholte numa direcao (sem modelar a heterogeneidade nem a
+atenuacao Q), fases independentes entre tipos de onda e amplitudes em
+unidades arbitrarias: cinematica (f<sub>s</sub>, c, f<sub>n</sub>, direcoes)
+calibrada em Mero, amplitudes relativas aproximadas.</p>
+<p>O dialogo mostra f<sub>s</sub> = 2/T, os cortes f<sub>n</sub> para a
+lamina usada (padrao: mediana dos receptores), c<sub>Sch</sub> e
+E<sub>dir,Sch</sub> em f<sub>s</sub> e, com a reverberacao vertical,
+R<sub>b</sub>. Padrao: <b>180 s</b> a <b>20 Hz</b>, banda 0,05-3 Hz. Saida:
+<code>NOISE/MICROSSISMO/microssismo_&lt;data&gt;.cseis</code> (+
+<code>.json</code>); nas posicoes do PRM,
+<code>microssismo_prm_&lt;data&gt;.cseis</code>. Na correlacao o pico aparece
+no atraso da velocidade de grupo U; com o campo direcional, os lados causal
+e nao causal diferem (Scholte de ESE e modos de WNW dao assimetrias
+opostas). Para ver a Scholte use janelas longas (60 s ou mais) e registros
+longos.</p>
+<h4>Direcao do ruido -- assimetria da correlacao</h4>
+<p><b>Computation &gt; Direcao do ruido</b> (ou Modelagem de Ruido &gt;
+Direcao do ruido).</p>
+<p><b>Por que nao a autocorrelacao:</b> a autocorrelacao de um unico traco
+e <b>sempre simetrica</b> (C<sub>AA</sub>(-&tau;) = C<sub>AA</sub>(&tau;)): ela
+mostra o conteudo de frequencia do ruido, mas nao de onde ele vem. A direcao
+esta na <b>correlacao cruzada de um par</b> de receptores A e B (eqs. 13-14
+do artigo):</p>
+<p style="margin-left:20px">C<sub>AB</sub>(&tau;) = &Sigma;<sub>t</sub>
+u<sub>A</sub>(t) &middot; u<sub>B</sub>(t + &tau;) = F<sup>-1</sup>{U<sub>A</sub>*(&omega;)
+U<sub>B</sub>(&omega;)}(&tau;)</p>
+<p>Se o ruido chega primeiro em A, o registro de B e uma copia atrasada e o
+pico de C<sub>AB</sub> fica em &tau; = (r<sub>B</sub> - r<sub>A</sub>)/c &gt; 0
+(lado <b>causal</b>); se chega primeiro em B, o pico fica em &tau; &lt; 0 (lado
+<b>nao causal</b>). C<sub>AB</sub>(&tau;) = C<sub>BA</sub>(-&tau;), mas isso nao
+implica simetria em &tau; = 0. A <b>assimetria</b></p>
+<p style="margin-left:20px">a = (E<sub>c</sub> - E<sub>nc</sub>) / (E<sub>c</sub> + E<sub>nc</sub>)</p>
+<p>(E<sub>c</sub>, E<sub>nc</sub> = energia de C<sub>AB</sub> nos lados causal e
+nao causal, dentro da janela |&tau;| &lt;= distancia do par/c + margem) vai
+de +1 (fonte do lado de A) a -1 (fonte do lado de B); perto de 0 quando a
+fonte esta na mediatriz do par.</p>
+<p><b>Processamento:</b> o traco e cortado em <b>janelas</b> (Janela de
+correlacao, ex. 20 s), cada uma com taper; as correlacoes das janelas sao
+<b>empilhadas</b>: &Ccirc;<sub>AB</sub>(&tau;) = &Sigma;<sub>w</sub> a<sub>w</sub>
+C<sub>AB</sub><sup>(w)</sup>(&tau;) / &Sigma;<sub>w</sub> a<sub>w</sub>, com
+a<sub>w</sub> = 1 e N<sub>w</sub> janelas (eq. 15). O <b>branqueamento espectral</b> divide o espectro pela sua
+amplitude suavizada: achata os picos tonais e deixa a parte de banda larga
+dominar. Cada receptor e correlacionado com os <b>N vizinhos</b> mais
+proximos e tambem com o mais proximo em cada um de N <b>setores de
+direcao</b> (Vizinhos por receptor, ex. 8 = 8 setores de 45 graus), ate a
+<b>distancia maxima</b>. A
+automatica alcanca a <b>linha vizinha</b> (1,5x a distancia entre linhas, ou
+4x o espacamento na linha, o maior). Isso e essencial em levantamentos de
+linhas (OBN ou PRM): um par mede so a componente da direcao <b>ao longo do
+par</b>; se todos os pares ficassem na mesma linha, as setas sairiam deitadas
+sobre a linha, virando no ponto da linha mais proximo da fonte, sem a
+componente perpendicular.</p>
+<p><b>Resultado no mapa:</b></p>
+<ul>
+<li><b>uma seta por OBN</b> -- a assimetria varia como o cosseno do angulo
+entre o par e a direcao da fonte (a &asymp; d &middot; e, e = vetor unitario
+do vizinho para o OBN); o ajuste por minimos quadrados nos vizinhos da a
+direcao d (o que tambem corrige a tendencia dos OBNs da borda, que so tem
+vizinhos de um lado). Comprimento da seta = coerencia (0 a 1);</li>
+<li><b>azimute geral</b> (seta roxa a partir do centro da malha) -- soma de
+todos os pares, com sua coerencia;</li>
+<li><b>posicao estimada</b> (estrela azul) -- os atrasos dos picos das
+correlacoes (diferencas de tempo de chegada) ajustados por busca em grade
+(com a profundidade suposta da fonte). So e mostrada quando o ajuste e bom
+(residuo &lt;= 3 amostras) e o ponto nao cai na borda da busca; fonte longe
+da malha -&gt; vale so o azimute.</li>
+</ul>
+<p>Se o arquivo veio da modelagem, o relatorio mostra o erro de azimute e de
+posicao em relacao a fonte verdadeira.</p>
+<p><b>Efeito dos harmonicos na correlacao:</b> um sinal que se repete a cada
+1/f0 (125 ms com f0 = 8 Hz) da uma correlacao com lobulos repetidos a cada
+1/f0 em volta do pico. Por isso o branqueamento ajuda, e o ruido <b>tonal
+puro</b> (sem banda larga) da direcao pouco confiavel: a correlacao fica
+periodica e nao se sabe qual lobulo e o certo (a posicao nao e estimada).</p>
+
+<h4>Beamforming do ruido -- mapa de potencia</h4>
+<p><b>Computation &gt; Beamforming do ruido</b> (ou Modelagem de Ruido &gt;
+Beamforming). Usa <b>todos os receptores ao mesmo tempo</b>: para cada
+posicao candidata g da fonte (uma grade sobre a area, na profundidade
+suposta) calcula o tempo de percurso ate cada receptor,
+t<sub>i</sub>(g) = |r<sub>i</sub> - g| / c, corrige a fase de cada receptor
+por esse tempo e soma. Onde a hipotese esta certa, todos somam em fase e a
+potencia e maxima:</p>
+<p><code>B(g) = &Sigma;<sub>i</sub> U<sub>i</sub>(f) e<sup>i2&pi;f
+t<sub>i</sub>(g)</sup> &nbsp;&nbsp; P(g) = (|B|&sup2; - &Sigma;|U<sub>i</sub>|&sup2;)
+/ ((&Sigma;|U<sub>i</sub>|)&sup2; - &Sigma;|U<sub>i</sub>|&sup2;)</code></p>
+<p>(Bartlett focado, campo proximo; sem a diagonal = sem as
+autocorrelacoes), media sobre as janelas e as frequencias. P vai de 0 a 1
+(1 = todos os receptores em fase). E o mesmo que somar as correlacoes de
+<b>todos os pares</b> lidas no atraso previsto para g.</p>
+<p><b>Passo a passo:</b></p>
+<ol>
+<li><b>Malha de candidatos</b> -- uma grade 2-D (x, y) de posicoes
+possiveis da fonte, na profundidade suposta (fixa).</li>
+<li><b>Atrasos e alinhamento</b> -- para cada ponto g, o tempo de percurso
+ate cada receptor, t<sub>i</sub> = |r<sub>i</sub> - g| / c; o sinal de cada
+receptor e alinhado por deslocamento de fase no dominio da frequencia
+(U<sub>i</sub> x e<sup>i2&pi;f t<sub>i</sub></sup>), so nas frequencias
+escolhidas (picos mais fortes ou espalhadas na banda). Com <b>so a
+fase</b>, |U<sub>i</sub>| = 1 e todos os receptores pesam igual.</li>
+<li><b>Soma</b> -- soma <b>complexa</b> dos espectros alinhados, B(g). Se g
+for a fonte verdadeira as fases coincidem e a soma e grande; se nao, as
+fases se cancelam.</li>
+<li><b>Potencia</b> -- P = |B|&sup2; menos as autocorrelacoes
+(&Sigma;|U<sub>i</sub>|&sup2;, que nao trazem informacao de posicao),
+normalizada de 0 a 1, e media sobre as janelas de tempo e as
+frequencias.</li>
+<li><b>Pico</b> -- repetindo 2-4 para todos os pontos da malha obtem-se o
+mapa; o maximo e a posicao estimada da fonte.</li>
+</ol>
+<p><b>Diferenca para a Direcao do ruido (assimetria):</b> a assimetria so
+pergunta se a energia da correlacao de cada par esta no lado causal ou
+nao causal (de que lado do par esta a fonte) -- robusta, rapida, pouco
+sensivel ao espacamento, mas com resolucao baixa, e com duas fontes as setas
+apontam para uma media. O beamforming usa a <b>fase exata</b>: resolucao
+muito maior (~&lambda; / abertura), <b>separa varias fontes</b> (picos
+distintos) -- mas sofre de <b>aliasing</b> e e bem mais caro. Use os dois e
+compare: as setas devem convergir para o pico do mapa.</p>
+<p><b>Parametros:</b> banda e velocidade (como na Direcao), janela (a
+resolucao em frequencia e 1/janela), <b>frequencias</b>: os N picos mais
+fortes da banda (bom para tons de broca/navio) ou N espalhadas
+uniformemente (banda larga); <b>so a fase</b> (cada receptor pesa igual,
+robusto a ganhos diferentes); profundidade suposta da fonte; margem alem
+dos receptores (automatica = 25% da malha) e celula da grade (automatica
+~150 celulas no lado maior; maximo 250000 celulas).</p>
+<p><b>ALIASING ESPACIAL.</b> Para a soma em fase ser unica, os receptores
+precisam estar a menos de meio comprimento de onda:
+<b>espacamento &lt; &lambda;/2 = c/(2f)</b>, ou seja, sem aliasing ate
+f = c/(2&middot;espacamento). Na agua (c = 1500 m/s): 50 m -&gt; 15 Hz;
+100 m -&gt; 7,5 Hz; 300 m -&gt; 2,5 Hz. Acima disso aparecem <b>maximos
+falsos</b> (lobulos de grade): faixas ou picos repetidos, em geral
+perpendiculares as linhas quando o espacamento entre linhas e grande (caso
+tipico do PRM). Antes de calcular, o programa mostra o espacamento na linha
+e entre linhas, as frequencias-limite e avisa se a banda passa delas.
+Atenuam o problema: fonte dentro ou perto da malha, varias frequencias
+(os lobulos falsos mudam de lugar com f e se cancelam na media, o
+verdadeiro fica), e comparar com as setas da Direcao.</p>
+<p><b>TEMPO DE CALCULO.</b> Proporcional a <b>receptores x frequencias x
+celulas da grade</b> (cada celula e cada frequencia exigem a fase de todos
+os receptores). O programa mede a velocidade da maquina e mostra o tempo
+estimado antes de comecar (da para cancelar durante). Ex.: 427 receptores x
+16 frequencias x 151 x 136 celulas ~ 5 s; 3000 receptores x 64
+frequencias x 250000 celulas pode levar dezenas de minutos. Para reduzir:
+celula maior, menos frequencias, margem menor (ou primeiro uma grade
+grossa, depois uma fina com margem menor em volta do pico).</p>
+<p><b>Resultado no mapa:</b> raster <code>NOISE/BeamForming/beamforming_&lt;data&gt;.gpkg</code>
+em <b>dB relativo ao pico</b> (-20 a 0 dB, paleta espectral: azul-escuro =
+-20 dB ou menos, verde ~ -10 dB, vermelho = 0 dB; a <b>Legenda</b> mostra a
+barra de cores com a escala em dB, e o Info o valor de cada celula) e a camada <b>Fonte de ruido (beamforming, picos)</b> com os 3
+maiores maximos (atributos ordem, potencia, relativa). O relatorio lista os
+picos e a razao pico 1 / pico 2: &gt;= 2 = pico bem definido; perto de 1 =
+<b>ambiguo</b> (aliasing ou mais de uma fonte). Com ruido modelado mostra
+tambem o erro de posicao.</p>
+<p><b>Limitacoes:</b> so a onda direta na agua (sem reflexao no fundo nem
+ghost no modelo de tempo), velocidade constante, profundidade da fonte
+suposta; erros de posicao/relogio dos receptores maiores que ~&lambda;/4
+borram o pico.</p>
+
+<h4>Arquivos de ruido: ler o ruido</h4>
+<p>Os dialogos de <b>Direcao do ruido</b> e <b>Plotar ruido</b> leem:</p>
+<ul>
+<li>o <code>.cseis</code> da modelagem (com o <code>.json</code> ao lado: o
+relatorio compara com a fonte verdadeira);</li>
+<li>qualquer <code>.cseis</code> gravado (ex.: ruido real dos OBNs) -- um
+arquivo com um traco por OBN, ou <b>varios arquivos</b> (selecione todos no
+dialogo, ex. um por OBN). O OBN de cada traco vem do cabecalho
+<code>obn_id</code>, senao de <code>linenum</code>/<code>rcv</code>, senao do
+nome do arquivo (<code>L&lt;linha&gt;N&lt;obn&gt;</code>, como
+<code>comp1_L1191N2397.cseis</code>), senao de <code>ffid</code>/
+<code>chan</code>. Um arquivo <code>L...N...</code> com varios tracos no
+mesmo lugar e tratado como registros seguidos do mesmo OBN (emendados no
+tempo). Se o arquivo nao tiver coordenadas (<code>rec_x</code>/
+<code>rec_y</code>) ou profundidade (<code>rec_wdep</code>), elas vem da
+camada <b>OBN receivers</b> ou <b>PRM receivers</b> pelo id (linha + node;
+primeiro a camada usada na modelagem, depois OBN, depois PRM -- carregue-a
+antes). Todos os arquivos
+precisam ter a mesma amostragem; tracos de tamanhos diferentes sao cortados
+no menor. Amostras comprimidas (1-2 bytes) nao sao lidas;</li>
+<li>os <code>.npz</code> antigos (<code>RUIDO/</code>).</li>
+</ul>
+<p>Sem o <code>.json</code> (dados reais), banda e velocidade "do arquivo"
+passam a ser 5-80 Hz e 1500 m/s -- ajuste nos dialogos.</p>
+<p><b>Modelagem de Ruido &gt; Apagar ruidos e derivados</b> -- lista os
+ruidos de <code>NOISE/FONTE</code> e <code>NOISE/MICROSSISMO</code>, cada um
+com o que foi feito a partir dele (tamanho em MB): os VSGs
+(<code>NOISE/VSG/&lt;nome&gt;</code>) e os <code>.cseis</code> dos plots
+(<code>NOISE/PLOT/&lt;nome&gt;_*</code>, inclusive os VSGs abertos no
+SeaView). Marque e <b>Apagar selecionados</b> (pede confirmacao com a lista;
+nao ha lixeira). <b>Manter o ruido</b> apaga so os derivados. A ultima linha
+(<i>orfaos</i>) junta VSGs e plots cujo ruido ja nao existe. Os mapas de
+beamforming (<code>NOISE/BeamForming</code>) nao entram.</p>
+
+<h4>Plotar ruido (SeaView) e QC</h4>
+<p><b>Plotar ruido</b> (icone na barra, Ctrl+R, ou Modelagem de Ruido &gt;
+Plotar ruido...) -- a partir do(s) arquivo(s) de ruido:</p>
+<ul>
+<li><b>Ruido por linha de receptor</b> -- grava os tracos da linha escolhida
+(ou de todas, ordenadas por linha/OBN) num <code>.cseis</code> e abre no
+<b>SeaView</b> (mesmos cabecalhos do arquivo da modelagem);</li>
+<li><b>Correlacao do OBN mestre com a linha</b> -- grava a correlacao cruzada
+do OBN mestre com cada OBN da linha (traco normalizado, atraso de -T a +T: o
+atraso zero fica no meio do traco, <code>delay_time</code> = -T ms;
+<code>offset</code> = distancia ao mestre, negativa para OBNs de numero
+menor; <code>source</code> = OBN mestre). A energia de um lado ou do outro
+do zero mostra a assimetria ao longo da linha; o traco do mestre e a
+autocorrelacao (simetrica); a assimetria de cada OBN fica no cabecalho
+<code>asym</code>;</li>
+<li><b>QC</b> -- grafico de demonstracao: (1) a autocorrelacao do mestre,
+simetrica; (2) as correlacoes com os vizinhos, lado causal em vermelho e
+nao causal em azul, com a janela da assimetria pontilhada e o azimute e a
+assimetria de cada par; (3) a assimetria x azimute do par (vizinho -&gt;
+mestre) com o ajuste em cosseno: o maximo e a direcao do ruido nesse OBN (e,
+se houver, a direcao da fonte modelada e o erro). A barra da janela tem zoom
+e salvar PNG. Com a fonte muito perto do mestre (dentro da vizinhanca) a
+assimetria foge do cosseno e o ajuste piora.</li>
+</ul>
+<p>Os arquivos dos plots vao para <code>NOISE/PLOT</code>. O
+<code>seaview.sh</code> e procurado no PATH; se nao estiver, o app pergunta
+onde esta uma vez (muda em <b>Preferences &gt; Caminho do
+seaview.sh...</b>). Cada plot abre um SeaView separado; o dialogo fica aberto
+para outros plots. O arquivo da modelagem (<code>NOISE/*.cseis</code>) tambem
+pode ser aberto direto no SeaView.</p>
+
+<h4>Dicas e limitacoes</h4>
+<ul>
+<li>Mais duracao = mais janelas empilhadas = direcao mais estavel; com SNR
+baixo (ruido da fonte abaixo do local), aumente a duracao.</li>
+<li>Use a banda onde o ruido da fonte e forte; fora dela so entra ruido
+local.</li>
+<li>O modelo e acustico (hidrofone) em agua homogenea: sem geofones, sem
+reflexao no fundo, sem varias fontes ao mesmo tempo.</li>
+<li>Dados reais: so a componente que estiver no arquivo (normalmente o
+hidrofone); o metodo supoe uma fonte dominante e ruido de fundo
+incoerente.</li>
 </ul>
 <p><b>File</b> -- <b>Work Directory</b> (pasta inicial dos dialogos "Open
 file"), <b>Set Project CRS</b> (CRS do mapa e das coordenadas dos .txt),
@@ -210,6 +927,12 @@ class MainWindow(QMainWindow):
         # loading the same file/table again restores them (persisted).
         self.dynDefs = {}
         self.gpkgStyles = {}
+        # Batimetria: per-source settings (see BATHY_DEFAULTS, persisted)
+        # and contour styles chosen before their layer exists
+        self.bathySettings = {s: dict(BATHY_DEFAULTS) for s in BATHY_SOURCES}
+        self._pendingStyle = {}
+        self.noiseSettings = dict(NOISE_DEFAULTS)   # persisted
+        self._prevMapTool = None
         self._gpkgCounter = 0
 
         # on-canvas LAYER ORDER panel and legend (same idea as nodesqc):
@@ -268,7 +991,7 @@ class MainWindow(QMainWindow):
         self.layerOrderList.customContextMenuRequested.connect(
             self._layerOrderContextMenu)
         self.layerOrderList.itemDoubleClicked.connect(
-            lambda item: self.editLayerStyle(item.data(Qt.UserRole)))
+            lambda item: self._editLayer(item.data(Qt.UserRole)))
         self.layerOrderPanel = MovablePanel(
             self.map_canvas, "LAYER ORDER", self.layerOrderList,
             on_moved=lambda pos: self._panelMoved('layer_order', pos),
@@ -380,6 +1103,76 @@ class MainWindow(QMainWindow):
                     lambda _=False, k=key, f=fmt: self.loadLayer(k, f))
                 menu.addAction(act)
 
+        # Computation
+        compMenu = menubar.addMenu('Computation')
+        for src in BATHY_SOURCES:
+            self._addMenuAction(compMenu,
+                'Batimetria -- %s...' % self._bathyLabel(src),
+                lambda _=False, s=src: self.computeBathymetry(s),
+                tip='Raster + curvas de nivel (IDW, como o Fundo do Mar do nodesqc)')
+        self._addMenuAction(compMenu, 'Curvas de nivel (do raster)...',
+                            self.contoursToolbar,
+                            tip='Equidistancia/cores e (re)calculo das curvas '
+                                'de nivel a partir do raster de batimetria')
+
+        compMenu.addSeparator()
+        self._addMenuAction(compMenu,
+            'Direcao do ruido (assimetria da correlacao)...',
+            self.computeNoiseDirection,
+            tip='Direcao/posicao de uma fonte de ruido a partir da correlacao '
+                'cruzada entre pares de OBNs')
+        self._addMenuAction(compMenu,
+            'Beamforming do ruido (mapa de potencia)...',
+            self.computeNoiseBeamforming,
+            tip='Mapa de potencia (beamforming focado) das posicoes possiveis '
+                'da fonte -- cuidado com aliasing e tempo de calculo')
+
+        # Modelagem de Ruido
+        noiseMenu = menubar.addMenu('Modelagem de Ruido')
+        self._addMenuAction(noiseMenu, 'Gerar ruido (fonte na lamina d\'agua)...',
+            lambda _=False: self.generateNoise(),
+            tip='Fonte de ruido (broca, navio, ...) gravada por todos os OBNs')
+        self._addMenuAction(noiseMenu, 'Gerar ruido -- clicar a fonte no mapa...',
+            self.pickNoiseSource,
+            tip='Clique no mapa a posicao da fonte; abre o dialogo de ruido')
+        self._addMenuAction(noiseMenu, 'Gerar microssismo (swell na superficie)...',
+            lambda _=False: self.generateMicroseism(),
+            tip='Ruido ambiente do swell: reverberacao dispersiva na lamina '
+                'd\'agua + onda Scholte no fundo (NOISE/MICROSSISMO)')
+        self._addMenuAction(noiseMenu, 'Gerar microssismo -- clicar a linha no mapa...',
+            self.pickMicroseismLine,
+            tip='Clique um receptor: o microssismo e modelado so na linha dele '
+                '(Ctrl+clique soma linhas); abre o dialogo do microssismo')
+        noiseMenu.addSeparator()
+        self._addMenuAction(noiseMenu,
+            'Direcao do ruido (assimetria da correlacao)...',
+            self.computeNoiseDirection)
+        self._addMenuAction(noiseMenu,
+            'Beamforming do ruido (mapa de potencia)...',
+            self.computeNoiseBeamforming)
+        noiseMenu.addSeparator()
+        self._addMenuAction(noiseMenu,
+            'VSGs por interferometria (NOISE/VSG)...',
+            lambda _=False: self.computeVSG(),
+            tip='Virtual source gathers: correlacao de cada receptor (fonte '
+                'virtual) com os outros, em .cseis para o SeaView')
+        self._addMenuAction(noiseMenu,
+            'Plotar VSG (clicar a fonte virtual) e dispersao D(f, c)...',
+            lambda _=False: self.plotVSG(),
+            tip='Um VSG ja calculado, escolhido clicando no mapa o receptor '
+                'de referencia, com a imagem de dispersao opcional')
+        self._addMenuAction(noiseMenu,
+            'Plotar ruido por linha (SeaView) / QC da assimetria...',
+            lambda _=False: self.plotNoise(),
+            tip='Tracos por linha de receptor e correlacao do OBN mestre em .cseis '
+                '(SeaView); grafico de QC da assimetria')
+        noiseMenu.addSeparator()
+        self._addMenuAction(noiseMenu,
+            'Apagar ruidos e derivados (VSG, PLOT)...',
+            lambda _=False: self.deleteNoiseFiles(),
+            tip='Lista os ruidos de NOISE com os VSGs e .cseis de plot feitos a '
+                'partir deles; apaga os marcados (com confirmacao)')
+
         # View
         viewMenu = menubar.addMenu('View')
         self.viewStatAct = QAction('View statusbar', self, checkable=True)
@@ -406,6 +1199,9 @@ class MainWindow(QMainWindow):
         prefMenu = menubar.addMenu('Preferences')
         self._addMenuAction(prefMenu, 'Canvas background color...',
                             self.colorDialog)
+        self._addMenuAction(prefMenu, 'Caminho do seaview.sh...',
+            lambda _=False: self._seaviewExecutable(ask=True),
+            tip='seaview.sh (OpenSeaSeis) usado para plotar o ruido')
         stylesMenu = prefMenu.addMenu('Layer Preferences')
         for key, d in LAYER_DEFS.items():
             self._addMenuAction(stylesMenu, '%s...' % d['title'],
@@ -429,6 +1225,16 @@ class MainWindow(QMainWindow):
         self.tool_zoomin = QgsMapToolZoom(self.map_canvas, False)
         self.tool_info = infoTool(self.map_canvas)
         self.tool_connect = MeasureTool(self.map_canvas, self)
+        self.tool_noisepick = QgsMapToolEmitPoint(self.map_canvas)
+        self.tool_noisepick.canvasClicked.connect(self._noisePicked)
+        self.tool_mslinepick = QgsMapToolEmitPoint(self.map_canvas)
+        self.tool_mslinepick.setCursor(Qt.PointingHandCursor)
+        self.tool_mslinepick.canvasClicked.connect(self._msLinePicked)
+        self.tool_vsgpick = QgsMapToolEmitPoint(self.map_canvas)
+        self.tool_vsgpick.setCursor(Qt.CrossCursor)
+        self.tool_vsgpick.canvasClicked.connect(self._vsgPicked)
+        self._vsgIndex = None
+        self._vsgWin = None
 
         self.actionPan = self._addToolAction(
             "pan.png", 'Pan', "Ctrl+1", 'Pan mode', tool=self.tool_pan_tool)
@@ -462,12 +1268,63 @@ class MainWindow(QMainWindow):
         btn = self.toolbar.widgetForAction(self.connect_action)
         btn.setMenu(self.connectModeMenu)
         btn.setPopupMode(QToolButton.MenuButtonPopup)
-        # Right-click on the toolbar: over Connect opens its mode menu,
-        # anywhere else does nothing (no Qt "Map Tools" show/hide popup --
+        # Right-click on the toolbar: over Connect opens its mode menu (over
+        # Receptores, its load menu), anywhere else does nothing (no Qt "Map Tools" show/hide popup --
         # see also createPopupMenu below)
         self.toolbar.setContextMenuPolicy(Qt.CustomContextMenu)
         self.toolbar.customContextMenuRequested.connect(self._toolbarContextMenu)
         self.setConnectMode('distance', activate=False)
+
+        # Receptores ("R"): menu to load OBN receivers / PRM receivers; the
+        # file dialog starts in the Work Directory with the matching file
+        # already selected. Left click or right click opens the menu.
+        self.toolbar.addSeparator()
+        self.receiversMenu = QMenu(self)
+        for key in ('obn_receivers', 'prm_receivers'):
+            d = LAYER_DEFS[key]
+            a = self.receiversMenu.addAction('Carregar %s...' % d['title'])
+            a.triggered.connect(lambda _=False, k=key: self.loadLayer(k, 'txt'))
+        self.actionReceivers = QAction(
+            self._letterIcon('R', '#0050c8'), 'Receptores', self)
+        self.actionReceivers.setStatusTip(
+            'Receptores: carregar OBN receivers ou PRM receivers (arquivos '
+            'da Work Directory)')
+        self.actionReceivers.setMenu(self.receiversMenu)
+        self.toolbar.addAction(self.actionReceivers)
+        self.toolbar.widgetForAction(self.actionReceivers).setPopupMode(
+            QToolButton.InstantPopup)
+
+        # Batimetria / Curvas de nivel (icons from nodesqc)
+        self.toolbar.addSeparator()
+        self.actionBathy = self._addToolAction(
+            "fmar.png", 'Batimetria', "Ctrl+9",
+            'Batimetria: raster + curvas de nivel (pergunta a camada: OBN '
+            'receivers ou PRM receivers)', slot=self.computeBathymetryToolbar)
+        self.actionContours = self._addToolAction(
+            "curves.png", 'Curvas de nivel', "Ctrl+0",
+            'Curvas de nivel: equidistancia/cores e (re)calculo a partir do '
+            'raster de batimetria', slot=self.contoursToolbar)
+        self.actionPlotNoise = self._addToolAction(
+            "gather.png", 'Plotar ruido', "Ctrl+R",
+            'Plotar ruido: tracos por linha de receptor e correlacao do OBN '
+            'mestre (SeaView), QC da assimetria da correlacao',
+            slot=lambda: self.plotNoise())
+        self.actionVSG = QAction(self._letterIcon('VSG', '#007a3d'),
+                                 'VSGs por interferometria', self)
+        self.actionVSG.setShortcut('Ctrl+G')
+        self.actionVSG.setStatusTip(
+            'VSGs (fonte virtual em cada receptor) por correlacao cruzada do '
+            'ruido -> NOISE/VSG')
+        self.actionVSG.triggered.connect(lambda: self.computeVSG())
+        self.toolbar.addAction(self.actionVSG)
+        self.actionPlotVSG = QAction(self._vsgPlotIcon(),
+                                     'Plotar VSG (clicar a fonte virtual)', self)
+        self.actionPlotVSG.setShortcut('Ctrl+Shift+G')
+        self.actionPlotVSG.setStatusTip(
+            'Plotar um VSG ja calculado: clique no mapa o receptor de '
+            'referencia (fonte virtual); opcional a imagem de dispersao D(f, c)')
+        self.actionPlotVSG.triggered.connect(lambda: self.plotVSG())
+        self.toolbar.addAction(self.actionPlotVSG)
 
         # Snapshot shortcuts (same as nodesqc): save the map as shown to
         # <Work Directory>/SNAPSHOTS, and browse/compare/rename/delete them
@@ -512,6 +1369,56 @@ class MainWindow(QMainWindow):
         return QIcon(pm.scaled(TOOLBAR_ICON_SIZE, TOOLBAR_ICON_SIZE,
                                Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
+    @staticmethod
+    def _letterIcon(letter, color):
+        """Toolbar icon: one bold letter in `color`, TOOLBAR_ICON_SIZE px."""
+        n = TOOLBAR_ICON_SIZE
+        pm = QPixmap(n, n)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        font = QFont()
+        font.setBold(True)
+        font.setPixelSize(int(n * 0.85))
+        while (font.pixelSize() > 6
+               and QFontMetrics(font).horizontalAdvance(letter) > n - 2):
+            font.setPixelSize(font.pixelSize() - 1)
+        p.setFont(font)
+        p.setPen(QColor(color))
+        p.drawText(pm.rect(), Qt.AlignCenter, letter)
+        p.end()
+        return QIcon(pm)
+
+    @staticmethod
+    def _vsgPlotIcon():
+        """Toolbar icon of Plotar VSG: green 'VSG' with a yellow star."""
+        n = TOOLBAR_ICON_SIZE
+        pm = QPixmap(n, n)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        font = QFont()
+        font.setBold(True)
+        font.setPixelSize(int(n * 0.6))
+        while (font.pixelSize() > 6
+               and QFontMetrics(font).horizontalAdvance('VSG') > n - 2):
+            font.setPixelSize(font.pixelSize() - 1)
+        p.setFont(font)
+        p.setPen(QColor('#007a3d'))
+        p.drawText(0, 0, n, int(n * 0.62), Qt.AlignCenter, 'VSG')
+        cx, cy, r = n * 0.5, n * 0.78, n * 0.2
+        pts = [QPoint(int(cx + (r if k % 2 == 0 else r * 0.42)
+                          * math.sin(math.pi * k / 5)),
+                      int(cy - (r if k % 2 == 0 else r * 0.42)
+                          * math.cos(math.pi * k / 5))) for k in range(10)]
+        p.setPen(QPen(QColor('#333333'), 1))
+        p.setBrush(QColor('#ffd400'))
+        p.drawPolygon(*pts)
+        p.end()
+        return QIcon(pm)
+
     def _addToolAction(self, icon, text, shortcut, tip, tool=None, slot=None):
         act = QAction(self._toolbarIcon(icon), text, self)
         act.setShortcut(shortcut)
@@ -534,18 +1441,18 @@ class MainWindow(QMainWindow):
         if LAYER_DEFS[key].get('crs_warning') and not self._confirmProjectCRS(title):
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, 'Open %s file' % title, self.input_dir,
+            self, 'Open %s file' % title, self._layerStartPath(key, fmt),
             options=QFileDialog.DontUseNativeDialog)
         if not path:
             return
 
-        if fmt == 'txt' and LAYER_DEFS[key].get('txt_columns'):
+        if fmt == 'txt' and LAYER_DEFS[key].get('txt_layouts'):
             layer = self._readColumnsTxt(path, key)
             if layer is None:
                 return
         elif fmt == 'txt':
             # header row with (at least) x, y columns; any other column
-            # (s/l for OBN receivers, ...) is auto-detected and
+            # is auto-detected and
             # kept as an attribute, readable with the Info tool.
             url = QUrl.fromLocalFile(path)
             query = QUrlQuery()
@@ -577,6 +1484,28 @@ class MainWindow(QMainWindow):
                                    % (title, os.path.basename(path),
                                       layer.featureCount()), 5000)
 
+    def _layerStartPath(self, key, fmt):
+        """ Where the "Open file" dialog of layer `key` starts: the file
+        loaded before for it, if still there; else a file of the Work
+        Directory whose name looks like it (e.g. OBN_receivers*.txt for
+        obn_receivers: has both 'obn' and 'rec'); else the Work Directory."""
+        layer = self.layers.get(key)
+        prev = layer.customProperty('prm_file') if layer is not None else None
+        if prev and os.path.isfile(prev):
+            return prev
+        d = self.input_dir
+        words = key.lower().replace('receivers', 'rec').split('_')
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            return d
+        for name in names:
+            low = name.lower()
+            if (low.endswith('.' + fmt) and all(w in low for w in words)
+                    and os.path.isfile(os.path.join(d, name))):
+                return os.path.join(d, name)
+        return d
+
     def _confirmProjectCRS(self, title):
         """ Warn that the file's X/Y will be read in the project CRS
         (File > Set Project CRS); returns False if the user cancels. """
@@ -593,17 +1522,32 @@ class MainWindow(QMainWindow):
 
     def _readColumnsTxt(self, path, key):
         """ Read a header-less, whitespace-delimited ascii file whose
-        columns are fixed by LAYER_DEFS[key]['txt_columns'] into an
-        in-memory point layer (with a spatial index). A non-numeric first
-        line is taken as a header and skipped; any other bad line is
-        skipped and reported. Returns the layer, or None on failure. """
+        columns follow one of LAYER_DEFS[key]['txt_layouts'] (per line, the
+        longest layout that fits its number of columns) into an in-memory
+        point layer (with a spatial index). A non-numeric first line is
+        taken as a header and skipped; any other bad line is skipped and
+        reported. Returns the layer, or None on failure. """
         d = LAYER_DEFS[key]
-        columns = d['txt_columns']
+        layouts = sorted(d['txt_layouts'], key=len, reverse=True)
         dt_cols = d.get('txt_datetime')
+        splits = d.get('txt_split', {})
+
+        columns = []                    # union of the layouts, first seen
+        for lay in d['txt_layouts']:
+            for c in lay:
+                if c[0] not in (n for n, _ in columns):
+                    columns.append(c)
+        names = [n for n, _ in columns]
+        for col in list(names):
+            names += [n for n, _, _, _ in splits.get(col, ())]
 
         layer = QgsVectorLayer('Point?crs=%s' % self.projectCRS, key, 'memory')
-        qtype = {float: QVariant.Double, int: QVariant.Int}
+        qtype = {float: QVariant.Double, int: QVariant.Int,
+                 str: QVariant.String}
         fields = [QgsField(name, qtype[typ]) for name, typ in columns]
+        for col in (c[0] for c in columns):
+            fields += [QgsField(name, qtype[typ])
+                       for name, _, _, typ in splits.get(col, ())]
         if dt_cols:
             fields.append(QgsField('data_hora', QVariant.String))
         prov = layer.dataProvider()
@@ -618,22 +1562,32 @@ class MainWindow(QMainWindow):
                     if not parts:
                         continue
                     try:
-                        if len(parts) < len(columns):
-                            raise ValueError('expected %d columns, got %d'
-                                             % (len(columns), len(parts)))
-                        values = [typ(float(v)) if typ is int else typ(v)
-                                  for (_, typ), v in zip(columns, parts)]
+                        lay = next((l for l in layouts if len(parts) >= len(l)),
+                                   None)
+                        if lay is None:
+                            raise ValueError('too few columns')
+                        row = {name: (typ(float(v)) if typ is int else typ(v))
+                               for (name, typ), v in zip(lay, parts)}
+                        for col, _ in columns:
+                            for name, a, b, typ in splits.get(col, ()):
+                                piece = str(row.get(col) or '').strip()[a:b]
+                                width = (b if b is not None else 0) - a
+                                try:
+                                    row[name] = typ(piece) if len(piece) == width else None
+                                except ValueError:
+                                    row[name] = None
                     except ValueError:
                         if lineno == 1 and not feats:
                             continue          # header row
                         bad.append(lineno)
                         continue
-                    row = dict(zip((c[0] for c in columns), values))
+                    values = [row.get(n) for n in names]
                     if dt_cols:
-                        values.append(self._julianToText(*(row[c] for c in dt_cols)))
+                        dt = [row.get(c) for c in dt_cols]
+                        values.append('' if None in dt else self._julianToText(*dt))
                     feat = QgsFeature(layer.fields())
                     feat.setGeometry(QgsGeometry.fromPointXY(
-                        QgsPointXY(values[0], values[1])))
+                        QgsPointXY(row['x'], row['y'])))
                     feat.setAttributes(values)
                     feats.append(feat)
         except OSError as e:
@@ -644,7 +1598,7 @@ class MainWindow(QMainWindow):
         if not feats:
             QMessageBox.warning(self, "Layers",
                 "%s: no valid lines in %s\nExpected columns: %s"
-                % (d['title'], path, ' '.join(c[0] for c in columns)))
+                % (d['title'], path, ' '.join(c[0] for c in layouts[0])))
             return None
         prov.addFeatures(feats)
         prov.createSpatialIndex()
@@ -671,6 +1625,13 @@ class MainWindow(QMainWindow):
         if layer is None:
             return
         st = self.styles[key]
+        if self._geomKind(key) == 'raster':
+            layer.renderer().setOpacity(st['opacity'])
+            layer.triggerRepaint()
+            return
+        if self.dynDefs.get(key, {}).get('bathy'):
+            self._styleContours(key)
+            return
         layer.setRenderer(QgsSingleSymbolRenderer(self._layerSymbol(key)))
         layer.setOpacity(st['opacity'])
         layer.triggerRepaint()
@@ -798,7 +1759,7 @@ class MainWindow(QMainWindow):
     def _rememberGpkg(self, key):
         """Store nickname + style of a GPKG layer by its source."""
         d = self.dynDefs.get(key)
-        if d is None:
+        if d is None or d.get('generated'):
             return
         st = self.styles[key]
         self.gpkgStyles[d['source']] = dict(
@@ -876,6 +1837,3464 @@ class MainWindow(QMainWindow):
         self.map_canvas.refresh()
 
     # ------------------------------------------------------------------
+    # Computation > Batimetria -- as nodesqc's Fundo do Mar
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _bathyKeys(src):
+        """(raster key, contour key) of the bathymetry of source `src`."""
+        tag = BATHY_SOURCES[src]['tag']
+        return 'bathy_raster_' + tag, 'bathy_contour_' + tag
+
+    def _bathyLabel(self, src):
+        return "%s (%s)" % (LAYER_DEFS[src]['title'], BATHY_SOURCES[src]['field'])
+
+    def _bathyPoints(self, src):
+        """(x, y, z) of every point of `src` with a valid Z; (pts, skipped)."""
+        field = BATHY_SOURCES[src]['field']
+        points, skipped = [], 0
+        for feat in self.layers[src].getFeatures():
+            geom = feat.geometry()
+            try:
+                z = float(feat[field])
+            except (TypeError, ValueError, KeyError):
+                z = None
+            if z is None or math.isnan(z) or geom is None or geom.isEmpty():
+                skipped += 1
+                continue
+            pt = geom.asPoint()
+            points.append((pt.x(), pt.y(), z))
+        return points, skipped
+
+    def _askBathySource(self, title, sources, prompt='Calcular a partir de:'):
+        """Ask which source (of `sources`) to use; None if cancelled."""
+        if len(sources) == 1:
+            return sources[0]
+        labels = [self._bathyLabel(s) + ('' if s in self.layers
+                                         else '  -- nao carregada')
+                  for s in sources]
+        first = next((i for i, s in enumerate(sources) if s in self.layers), 0)
+        choice, ok = QInputDialog.getItem(self, title, prompt, labels, first, False)
+        return sources[labels.index(choice)] if ok else None
+
+    def computeBathymetryToolbar(self):
+        """Toolbar Batimetria: ask the source, then compute raster + curves."""
+        src = self._askBathySource('Batimetria', list(BATHY_SOURCES))
+        if src:
+            self.computeBathymetry(src)
+
+    def computeBathymetry(self, src):
+        """ IDW grid of the Z of source `src` (OBN receivers depth or PRM
+        receivers z) -> raster + contour lines (marching squares on the
+        same grid), saved in GPKG_out and added as two layers. Cell size
+        and contour interval are automatic ((extent)/60 and (Z range)/10)
+        unless set in the raster / contour dialogs, as in nodesqc. """
+        title = 'Batimetria -- %s' % LAYER_DEFS[src]['title']
+        if src not in self.layers:
+            QMessageBox.warning(self, title,
+                "Carregue antes a camada %s (Load layers > New ascii layers)."
+                % LAYER_DEFS[src]['title'])
+            return
+        cfg = self.bathySettings[src]
+        points, skipped = self._bathyPoints(src)
+        if len(points) < 3:
+            QMessageBox.warning(self, title,
+                "Menos de 3 pontos com %s valido (%d)."
+                % (BATHY_SOURCES[src]['field'], len(points)))
+            return
+        zs = [p[2] for p in points]
+        zmin, zmax = min(zs), max(zs)
+        if zmax <= zmin:
+            QMessageBox.warning(self, title,
+                "Todos os pontos tem o mesmo valor (%.2f) -- nao ha superficie "
+                "para contornar." % zmin)
+            return
+        xmin, xmax = min(p[0] for p in points), max(p[0] for p in points)
+        ymin, ymax = min(p[1] for p in points), max(p[1] for p in points)
+        cell = cfg['cell_size'] or seafloor.autoCellSize(xmin, xmax, ymin, ymax)
+        n_cols = max(int((xmax - xmin) / cell) + 1, 2)
+        n_rows = max(int((ymax - ymin) / cell) + 1, 2)
+        if n_cols * n_rows > BATHY_MAX_CELLS and cfg['cell_size']:
+            # a fixed cell too small for this area: automatic, this time only
+            cell = seafloor.autoCellSize(xmin, xmax, ymin, ymax)
+            n_cols = max(int((xmax - xmin) / cell) + 1, 2)
+            n_rows = max(int((ymax - ymin) / cell) + 1, 2)
+        n_cells = n_cols * n_rows
+        if n_cells > BATHY_MAX_CELLS:
+            QMessageBox.warning(self, title,
+                "Grade muito grande (%d x %d celulas)." % (n_cols, n_rows))
+            return
+        xs = [xmin + i * cell for i in range(n_cols)]
+        ys = [ymin + j * cell for j in range(n_rows)]
+        interval = self._contourInterval(src, zmin, zmax)
+
+        out_dir = self._bathyDir()
+        if out_dir is None:
+            return
+        tag = BATHY_SOURCES[src]['tag']
+        raster_path = os.path.join(out_dir, 'batimetria_%s.gpkg' % tag)
+
+        progress = QProgressDialog(title, "Cancelar", 0, n_cells, self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setLabelText("Interpolando grade (%d x %d celulas, %d pontos)..."
+                              % (n_cols, n_rows, len(points)))
+        progress.show()
+        QApplication.processEvents()
+        every = max(1, n_cells // 200)
+
+        def on_progress(done, tot):
+            if done % every == 0 or done == tot:
+                progress.setValue(done)
+                QApplication.processEvents()
+                if progress.wasCanceled():
+                    return False
+            return True
+
+        rkey, ckey = self._bathyKeys(src)
+        tmp = tempfile.mkdtemp(prefix='prm_bathy_')
+        raster = None
+        prev = {}
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            grid = seafloor.idwGrid(points, xs, ys, progress=on_progress)
+            if grid is None or progress.wasCanceled():
+                return
+            progress.setLabelText("Gravando raster...")
+            QApplication.processEvents()
+            # replace the previous result: its layers keep the files open
+            for k in (rkey, ckey):
+                if k in self.layers:
+                    prev[k] = (self.styles.get(k), self.layerOrder.index(k),
+                               self._isVisible(k))
+                    self._unloadLayer(k)
+            self._removeFile(raster_path)
+            bin_path = os.path.join(tmp, 'batimetria.bin')
+            seafloor.writeEnviGrid(bin_path, grid, xs, ys, cell,
+                                   crs_wkt=QgsCoordinateReferenceSystem(
+                                       self.projectCRS).toWkt())
+            tmp_layer = QgsRasterLayer(bin_path, 'tmp', 'gdal')
+            if tmp_layer.isValid() and seafloor.writeRasterLayerAsGpkg(
+                    tmp_layer, raster_path, 'batimetria_%s' % tag):
+                raster = QgsRasterLayer(raster_path, 'raster', 'gdal')
+                if not raster.isValid():
+                    raster = None
+            del tmp_layer
+        finally:
+            progress.close()
+            QApplication.restoreOverrideCursor()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        if raster is None:
+            QMessageBox.warning(self, title,
+                "Nao foi possivel gravar o raster:\n%s" % raster_path)
+            return
+        self._addGeneratedLayer(rkey, 'Batimetria %s (raster)' % BATHY_SOURCES[src]['name'],
+                                raster, raster_path, 'raster', prev.get(rkey),
+                                top=False, bathy=src, zrange=(zmin, zmax),
+                                cell=cell)
+        n_lines = self._contoursFromGrid(src, grid, xs, ys, zmin, zmax,
+                                         interval, prev.get(ckey))
+        self.refreshCanvas()
+        self._saveParams()
+        QMessageBox.information(self, title, "\n".join([
+            "%d pontos (%d ignorados sem %s valido)"
+            % (len(points), skipped, BATHY_SOURCES[src]['field']),
+            "Valores: %.2f a %.2f m" % (zmin, zmax),
+            "Grade: %d x %d celulas de %.1f m (IDW)" % (n_cols, n_rows, cell),
+            "Raster: %s" % raster_path,
+            "Curvas de nivel: %d linhas, equidistancia %.2f m"
+            % (n_lines, interval)]))
+
+    def _bathyDir(self):
+        out_dir = os.path.join(self.output_dir or self.input_dir or APP_DIR,
+                               BATHY_DIR)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, 'Batimetria',
+                                "Nao foi possivel criar %s:\n%s" % (out_dir, e))
+            return None
+        return out_dir
+
+    @staticmethod
+    def _removeFile(path):
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _contourInterval(self, src, zmin, zmax):
+        """Fixed equidistance of `src`, or automatic ((range)/10); never
+        more than 500 levels."""
+        auto = seafloor.autoInterval(zmin, zmax)
+        iv = self.bathySettings[src]['contour_interval'] or auto
+        return iv if (zmax - zmin) / iv <= 500 else auto
+
+    def _contoursFromGrid(self, src, grid, xs, ys, zmin, zmax, interval,
+                          prev=None):
+        """ Contour lines of `grid` every `interval`, written to GPKG_out
+        and added as the contour layer of `src` (replacing the previous
+        one). Returns the number of lines (0 = none / failed). """
+        rkey, ckey = self._bathyKeys(src)
+        if prev is None and ckey in self.layers:
+            prev = (self.styles.get(ckey), self.layerOrder.index(ckey),
+                    self._isVisible(ckey))
+            self._unloadLayer(ckey)
+        out_dir = self._bathyDir()
+        if out_dir is None:
+            return 0
+        path = os.path.join(out_dir, 'batimetria_%s_contour.gpkg'
+                            % BATHY_SOURCES[src]['tag'])
+        self._removeFile(path)
+        mem = QgsVectorLayer("LineString?crs=%s" % self.projectCRS, 'curvas', 'memory')
+        mem.dataProvider().addAttributes([QgsField('level', QVariant.Double)])
+        mem.updateFields()
+        feats = []
+        for level in seafloor.levels(zmin, zmax, interval):
+            for chain in seafloor.chainSegments(
+                    seafloor.marchingSquares(grid, xs, ys, level)):
+                if len(chain) < 2:
+                    continue
+                f = QgsFeature(mem.fields())
+                f.setGeometry(QgsGeometry.fromPolylineXY(
+                    [QgsPointXY(x, y) for x, y in chain]))
+                f.setAttribute('level', level)
+                feats.append(f)
+        if not feats:
+            return 0
+        mem.dataProvider().addFeatures(feats)
+        opts = QgsVectorFileWriter.SaveVectorOptions()
+        opts.driverName = 'GPKG'
+        opts.layerName = 'curvas_nivel'
+        res = QgsVectorFileWriter.writeAsVectorFormatV3(
+            mem, path, self.project.transformContext(), opts)
+        if res[0] != QgsVectorFileWriter.NoError:
+            return 0
+        layer = QgsVectorLayer(path, 'curvas', 'ogr')
+        if not layer.isValid():
+            return 0
+        self._addGeneratedLayer(ckey, 'Batimetria %s (curvas)' % BATHY_SOURCES[src]['name'],
+                                layer, path, 'line', prev, top=True, bathy=src,
+                                zrange=(zmin, zmax), interval=interval)
+        return len(feats)
+
+    # -- contour lines straight from the raster (toolbar Curvas de nivel)
+    def contoursToolbar(self):
+        """Toolbar Curvas de nivel: pick a computed bathymetry raster, set
+        interval / colors, and (re)calculate its contour lines."""
+        srcs = [s for s in BATHY_SOURCES if self._bathyKeys(s)[0] in self.layers]
+        if not srcs:
+            QMessageBox.information(self, 'Curvas de nivel',
+                "Nenhum raster de batimetria no mapa -- calcule antes com o "
+                "botao Batimetria (ou Computation > Batimetria).")
+            return
+        src = self._askBathySource('Curvas de nivel', srcs, 'Raster:')
+        if src:
+            self.editContours(src)
+
+    def recomputeContours(self, src):
+        """Contour lines from the raster of `src` (no new IDW): the raster
+        is read through its provider, downsampled if very large."""
+        rkey, ckey = self._bathyKeys(src)
+        raster = self.layers.get(rkey)
+        if raster is None:
+            return
+        zmin, zmax = self.dynDefs[rkey]['zrange']
+        prov = raster.dataProvider()
+        ext = raster.extent()
+        w, h = seafloor.downsampledDims(raster.width(), raster.height(),
+                                        BATHY_MAX_CELLS)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            block = prov.block(1, ext, w, h)
+            dx, dy = ext.width() / w, ext.height() / h
+            xs = [ext.xMinimum() + (i + 0.5) * dx for i in range(w)]
+            ys = [ext.yMinimum() + (j + 0.5) * dy for j in range(h)]
+            grid = [[None if block.isNoData(h - 1 - j, i)
+                     else block.value(h - 1 - j, i) for i in range(w)]
+                    for j in range(h)]
+            interval = self._contourInterval(src, zmin, zmax)
+            n = self._contoursFromGrid(src, grid, xs, ys, zmin, zmax, interval)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.refreshCanvas()
+        self._saveParams()
+        self.statusbar.showMessage(
+            "Curvas de nivel %s: %d linhas, equidistancia %.2f m"
+            % (BATHY_SOURCES[src]['name'], n, interval), 8000)
+        if not n:
+            QMessageBox.warning(self, 'Curvas de nivel',
+                "Nenhuma curva gerada -- tente uma equidistancia menor.")
+
+    def editContours(self, src):
+        """ Dialog: equidistance (automatic or fixed), color (one color or
+        following the raster color scale), width and labels of the contour
+        lines of `src`; OK (re)calculates them from the raster. """
+        rkey, ckey = self._bathyKeys(src)
+        if rkey not in self.layers:
+            return
+        cfg = self.bathySettings[src]
+        zmin, zmax = self.dynDefs[rkey]['zrange']
+        st = self.styles.get(ckey) or dict(color=QColor(BATHY_CONTOUR_COLOR),
+                                           width=0.4)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Curvas de nivel -- Batimetria %s"
+                           % BATHY_SOURCES[src]['name'])
+        form = QFormLayout(dlg)
+        form.addRow(QLabel("Valores do raster: %.2f a %.2f m" % (zmin, zmax)))
+
+        auto_iv = QCheckBox("Automatica (%.2f m)" % seafloor.autoInterval(zmin, zmax))
+        auto_iv.setChecked(not cfg['contour_interval'])
+        iv = QDoubleSpinBox()
+        iv.setRange(0.01, 1.0e5)
+        iv.setDecimals(2)
+        iv.setSuffix(" m")
+        iv.setValue(cfg['contour_interval'] or seafloor.autoInterval(zmin, zmax))
+        iv.setEnabled(not auto_iv.isChecked())
+        auto_iv.toggled.connect(lambda on: iv.setEnabled(not on))
+        form.addRow("Equidistancia:", auto_iv)
+        form.addRow("", iv)
+
+        color = [QColor(st['color'])]
+        color_btn = QPushButton()
+
+        def paint():
+            color_btn.setStyleSheet("background-color: %s;" % color[0].name())
+
+        def pick():
+            c = QColorDialog.getColor(color[0], dlg)
+            if c.isValid():
+                color[0] = c
+                paint()
+        paint()
+        color_btn.clicked.connect(pick)
+        ramp_chk = QCheckBox("Colorir pela escala de cores do raster")
+        ramp_chk.setChecked(bool(cfg['contour_ramp']))
+        color_btn.setEnabled(not ramp_chk.isChecked())
+        ramp_chk.toggled.connect(lambda on: color_btn.setEnabled(not on))
+        form.addRow("Cor:", color_btn)
+        form.addRow("", ramp_chk)
+        width = QDoubleSpinBox()
+        width.setRange(0.1, 10.0)
+        width.setSingleStep(0.1)
+        width.setDecimals(1)
+        width.setSuffix(" mm")
+        width.setValue(float(st.get('width', 0.4)))
+        form.addRow("Largura:", width)
+        labels = QCheckBox("Mostrar o valor nas curvas")
+        labels.setChecked(bool(cfg['contour_labels']))
+        form.addRow("Rotulos:", labels)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.button(QDialogButtonBox.Ok).setText("Calcular")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        cfg['contour_interval'] = None if auto_iv.isChecked() else iv.value()
+        cfg['contour_ramp'] = ramp_chk.isChecked()
+        cfg['contour_labels'] = labels.isChecked()
+        new_style = dict(self.styles.get(ckey) or dict(
+            size=2.0, opacity=1.0, shape='circle', fill=False))
+        new_style.update(color=color[0], width=width.value())
+        if ckey in self.layers:
+            self.styles[ckey] = new_style
+        self._pendingStyle[ckey] = new_style
+        self.recomputeContours(src)
+
+    def _styleContours(self, key):
+        """Renderer of a bathymetry contour layer: one color, or each level
+        colored by the raster scale; optional value labels."""
+        layer, d, st = self.layers[key], self.dynDefs[key], self.styles[key]
+        cfg = self.bathySettings[d['bathy']]
+        width = str(st.get('width', 0.4))
+        if cfg['contour_ramp']:
+            stops = self._rasterStops(d['bathy'], *d['zrange'])
+            cats = []
+            for lv in sorted({f['level'] for f in layer.getFeatures()}):
+                sym = QgsLineSymbol.createSimple({
+                    'color': '%d,%d,%d' % seafloor.colorAtValue(stops, lv),
+                    'width': width})
+                cats.append(QgsRendererCategory(lv, sym, "%g" % lv))
+            layer.setRenderer(QgsCategorizedSymbolRenderer('level', cats))
+        else:
+            layer.setRenderer(QgsSingleSymbolRenderer(self._layerSymbol(key)))
+        layer.setOpacity(st['opacity'])
+        if cfg['contour_labels']:
+            pal = QgsPalLayerSettings()
+            pal.fieldName = 'level'
+            pal.placement = QgsPalLayerSettings.Line
+            fmt = QgsTextFormat()
+            fmt.setSize(8)
+            fmt.setColor(QColor(st['color']) if not cfg['contour_ramp']
+                         else QColor(30, 30, 30))
+            buf = QgsTextBufferSettings()
+            buf.setEnabled(True)
+            buf.setSize(0.8)
+            fmt.setBuffer(buf)
+            pal.setFormat(fmt)
+            layer.setLabeling(QgsVectorLayerSimpleLabeling(pal))
+            layer.setLabelsEnabled(True)
+        else:
+            layer.setLabelsEnabled(False)
+        layer.triggerRepaint()
+
+    # -- raster color scale / intervals
+    def _rasterStops(self, src, zmin, zmax):
+        cfg = self.bathySettings[src]
+        lo = cfg['vmin'] if cfg['vmin'] is not None else zmin
+        hi = cfg['vmax'] if cfg['vmax'] is not None else zmax
+        if hi <= lo:
+            lo, hi = zmin, zmax
+        palette = seafloor.PALETTES.get(cfg['palette'], seafloor.DEFAULT_PALETTE)
+        return seafloor.colorStops(lo, hi, palette, cfg['invert'],
+                                   cfg['color_interval'])
+
+    def _applyRasterRenderer(self, key):
+        layer, d = self.layers[key], self.dynDefs[key]
+        ramp = QgsColorRampShader()
+        if d.get('beam'):
+            stops = seafloor.colorStops(d['zrange'][0], d['zrange'][1],
+                                        seafloor.PALETTES[NOISE_BEAM_PALETTE],
+                                        False, None)
+            ramp.setColorRampType(QgsColorRampShader.Interpolated)
+            fmt = "%.0f dB"
+        else:
+            cfg = self.bathySettings[d['bathy']]
+            stops = self._rasterStops(d['bathy'], *d['zrange'])
+            ramp.setColorRampType(QgsColorRampShader.Discrete if cfg['discrete']
+                                  else QgsColorRampShader.Interpolated)
+            fmt = "%.1f"
+        d['stops'] = stops
+        ramp.setColorRampItemList([
+            QgsColorRampShader.ColorRampItem(lv, QColor(*rgb), fmt % lv)
+            for lv, rgb in stops])
+        shader = QgsRasterShader()
+        shader.setRasterShaderFunction(ramp)
+        renderer = QgsSingleBandPseudoColorRenderer(layer.dataProvider(), 1, shader)
+        renderer.setOpacity(self.styles[key]['opacity'])
+        layer.setRenderer(renderer)
+        layer.triggerRepaint()
+
+    def editRasterColors(self, src):
+        """ Dialog: palette, invert, value range (automatic or fixed),
+        color interval (a color stop every N m), discrete classes and
+        opacity of the bathymetry raster of `src`, previewed live; and the
+        grid cell size (changing it recalculates the bathymetry). """
+        rkey, ckey = self._bathyKeys(src)
+        if rkey not in self.layers:
+            return
+        cfg = self.bathySettings[src]
+        original = dict(cfg)
+        orig_opacity = self.styles[rkey]['opacity']
+        d = self.dynDefs[rkey]
+        zmin, zmax = d['zrange']
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Escala de cores -- Batimetria %s (raster)"
+                           % BATHY_SOURCES[src]['name'])
+        form = QFormLayout(dlg)
+        form.addRow(QLabel("Valores do raster: %.2f a %.2f m" % (zmin, zmax)))
+        pal = QComboBox()
+        pal.setIconSize(QSize(60, 14))
+        for name, colors in seafloor.PALETTES.items():
+            stops = seafloor.colorStops(0.0, 1.0, colors, False, 0.1)
+            pal.addItem(QIcon(self._rampPixmap(stops, 60, 14, horizontal=True)),
+                        name)
+        pal.setCurrentIndex(max(0, pal.findText(cfg['palette'])))
+        form.addRow("Paleta:", pal)
+        inv = QCheckBox("Inverter (raso <-> fundo)")
+        inv.setChecked(bool(cfg['invert']))
+        form.addRow("", inv)
+
+        auto_rng = QCheckBox("Automatica (min / max do raster)")
+        auto_rng.setChecked(cfg['vmin'] is None and cfg['vmax'] is None)
+        vmin, vmax = QDoubleSpinBox(), QDoubleSpinBox()
+        for sb, val in ((vmin, cfg['vmin'] if cfg['vmin'] is not None else zmin),
+                        (vmax, cfg['vmax'] if cfg['vmax'] is not None else zmax)):
+            sb.setRange(-1.0e6, 1.0e6)
+            sb.setDecimals(2)
+            sb.setSuffix(" m")
+            sb.setValue(val)
+        rng_row = QHBoxLayout()
+        rng_row.addWidget(QLabel("de"))
+        rng_row.addWidget(vmin)
+        rng_row.addWidget(QLabel("a"))
+        rng_row.addWidget(vmax)
+        form.addRow("Intervalo de valores:", auto_rng)
+        form.addRow("", rng_row)
+
+        step = QDoubleSpinBox()
+        step.setRange(0.0, 1.0e5)
+        step.setDecimals(2)
+        step.setSuffix(" m")
+        step.setSpecialValueText("Automatico (min / meio / max)")
+        step.setValue(cfg['color_interval'] or 0.0)
+        form.addRow("Cor a cada:", step)
+        discrete = QCheckBox("Classes (cores em faixas, sem degrade)")
+        discrete.setChecked(bool(cfg['discrete']))
+        form.addRow("", discrete)
+
+        opac_row = QHBoxLayout()
+        opac = QSlider(Qt.Horizontal)
+        opac.setRange(0, 100)
+        opac.setValue(int(round(orig_opacity * 100)))
+        opac_lbl = QLabel("%d%%" % opac.value())
+        opac_row.addWidget(opac, 1)
+        opac_row.addWidget(opac_lbl)
+        form.addRow("Opacidade:", opac_row)
+
+        auto_cell = QCheckBox("Automatica ((extensao da area)/60)")
+        auto_cell.setChecked(not cfg['cell_size'])
+        cell = QDoubleSpinBox()
+        cell.setRange(0.1, 1.0e5)
+        cell.setDecimals(1)
+        cell.setSuffix(" m")
+        cell.setValue(cfg['cell_size'] or d.get('cell') or 10.0)
+        cell.setEnabled(not auto_cell.isChecked())
+        auto_cell.toggled.connect(lambda on: cell.setEnabled(not on))
+        form.addRow("Celula da grade:", auto_cell)
+        form.addRow("", cell)
+        form.addRow(QLabel("<i>Mudar a celula recalcula a batimetria (IDW).</i>"))
+
+        def preview(*_):
+            vmin.setEnabled(not auto_rng.isChecked())
+            vmax.setEnabled(not auto_rng.isChecked())
+            cfg['palette'] = pal.currentText()
+            cfg['invert'] = inv.isChecked()
+            fixed = not auto_rng.isChecked()
+            cfg['vmin'] = vmin.value() if fixed else None
+            cfg['vmax'] = vmax.value() if fixed else None
+            cfg['color_interval'] = step.value() or None
+            cfg['discrete'] = discrete.isChecked()
+            self.styles[rkey]['opacity'] = opac.value() / 100.0
+            opac_lbl.setText("%d%%" % opac.value())
+            self._applyRasterRenderer(rkey)
+            if ckey in self.layers and cfg['contour_ramp']:
+                self._styleContours(ckey)
+            self._updateLayerOrderPanel()
+            self._updateLegend()
+        for w, sig in ((pal, 'currentIndexChanged'), (inv, 'toggled'),
+                       (auto_rng, 'toggled'), (vmin, 'valueChanged'),
+                       (vmax, 'valueChanged'), (step, 'valueChanged'),
+                       (discrete, 'toggled'), (opac, 'valueChanged')):
+            getattr(w, sig).connect(preview)
+        preview()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec_() != QDialog.Accepted:
+            cfg.clear()
+            cfg.update(original)
+            self.styles[rkey]['opacity'] = orig_opacity
+            preview_off = True
+        else:
+            preview_off = False
+            new_cell = None if auto_cell.isChecked() else cell.value()
+            if new_cell != cfg['cell_size']:
+                cfg['cell_size'] = new_cell
+                self._saveParams()
+                self.computeBathymetry(src)
+                return
+        if preview_off:
+            self._applyRasterRenderer(rkey)
+            if ckey in self.layers:
+                self._styleContours(ckey)
+            self._updateLayerOrderPanel()
+            self._updateLegend()
+        self._saveParams()
+
+    # ------------------------------------------------------------------
+    # Modelagem de Ruido / Computation > Direcao do ruido
+    # ------------------------------------------------------------------
+    def _noiseDir(self):
+        d = os.path.join(self.output_dir or self.input_dir or APP_DIR, NOISE_DIR)
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, 'Ruido', "Nao foi possivel criar %s:\n%s"
+                                % (d, e))
+            return None
+        return d
+
+    @staticmethod
+    def _noisePaths(text):
+        """File names of the noise file field (several separated by ';')."""
+        return [p.strip() for p in (text or '').split(';') if p.strip()]
+
+    def _noiseFilesLabel(self, text):
+        paths = self._noisePaths(text)
+        if len(paths) == 1:
+            return os.path.basename(paths[0])
+        return "%d arquivos (%s ...)" % (len(paths), os.path.basename(paths[0]))
+
+    def _pickNoiseFiles(self, parent, edit):
+        """File dialog for the noise: one .cseis/.npz or several .cseis
+        (e.g. one per OBN); fills `edit` ('; '-separated). True if chosen."""
+        cur = self._noisePaths(edit.text())
+        start = os.path.dirname(cur[0]) if cur else (self._noiseDir() or self.input_dir)
+        paths, _ = QFileDialog.getOpenFileNames(
+            parent, 'Arquivo(s) de ruido (.cseis: um ou varios, ex. um por OBN)',
+            start, NOISE_FILTER, options=QFileDialog.DontUseNativeDialog)
+        if not paths:
+            return False
+        edit.setText('; '.join(paths))
+        return True
+
+    def _noiseCatalog(self):
+        """ Noise files of the Work Directory (NOISE/FONTE, NOISE/MICROSSISMO
+        and old ones loose in NOISE): [dict(path, kind, time, label)],
+        newest first. kind from the .json beside the file ('other' if there
+        is none); read once per file (cached by modification time). """
+        base = os.path.join(self.output_dir or self.input_dir or APP_DIR, NOISE_DIR)
+        cache = getattr(self, '_noiseCatCache', None)
+        if cache is None:
+            cache = self._noiseCatCache = {}
+        out = []
+        for d in (os.path.join(base, FONTE_DIR), os.path.join(base, MICRO_DIR),
+                  base):
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for name in names:
+                if not name.lower().endswith(('.cseis', '.npz')):
+                    continue
+                path = os.path.join(d, name)
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    continue
+                hit = cache.get(path)
+                if hit is None or hit['mtime'] != mtime:
+                    hit = dict(self._noiseFileInfo(path), path=path, mtime=mtime)
+                    cache[path] = hit
+                out.append(hit)
+        out.sort(key=lambda e: -e['time'])
+        return out
+
+    @staticmethod
+    def _noiseFileInfo(path):
+        """ kind, time and a readable label of a noise file, from its .json
+        (modelled) -- e.g. '12/12 13:22  PRM  Tp 12 s, Hs 3/2 m, 150 graus'. """
+        meta = {}
+        side = os.path.splitext(path)[0] + '.json'
+        if os.path.isfile(side):
+            try:
+                with open(side) as fh:
+                    meta = json.load(fh)
+            except (OSError, ValueError):
+                meta = {}
+        kind = meta.get('kind')
+        if kind not in dict(NOISE_FILE_KINDS):
+            kind = 'other'
+        try:
+            t = datetime.datetime.strptime(meta.get('created', ''), '%Y%m%d_%H%M%S')
+        except ValueError:
+            t = datetime.datetime.fromtimestamp(os.path.getmtime(path))
+        rec = {'prm_receivers': 'PRM', 'obn_receivers': 'OBN'}.get(
+            meta.get('receivers'), '')
+        if not rec and meta:            # older .json: from the file name
+            rec = 'PRM' if '_prm_' in os.path.basename(path) else 'OBN'
+        bits = []
+        if kind == 'microseism':
+            bits.append("Tp %g s, Hs %g/%g m, %g graus, %g-%g Hz" % (
+                meta.get('tp', 0), meta.get('hs1', 0), meta.get('hs2', 0),
+                meta.get('angle', 0), meta.get('fmin', 0), meta.get('fmax', 0)))
+        elif kind != 'other':
+            src = meta.get('source') or [0, 0, 0]
+            bits.append("fonte X %.0f Y %.0f prof. %.0f m, %g-%g Hz" % (
+                src[0], src[1], src[2] if len(src) > 2 else 0,
+                meta.get('fmin', 0), meta.get('fmax', 0)))
+        if meta.get('duration'):
+            bits.append("%.0f s" % meta['duration'])
+        label = "%s   %s   %s" % (t.strftime('%d/%m %H:%M'), rec or '-',
+                                  ", ".join(bits) or os.path.basename(path))
+        return dict(kind=kind, time=t.timestamp(), label=label)
+
+    @staticmethod
+    def _parseLines(text):
+        """ '1281, 1301 1400-1410' -> [1281, 1301, 1400, ..., 1410];
+        empty -> []. ValueError on anything else. """
+        out = []
+        for tok in text.replace(';', ',').replace(',', ' ').split():
+            a, sep, b = tok.partition('-')
+            try:
+                if sep:
+                    a, b = int(a), int(b)
+                    if b < a or b - a > 10000:
+                        raise ValueError
+                    out.extend(range(a, b + 1))
+                else:
+                    out.append(int(a))
+            except ValueError:
+                raise ValueError("'%s' nao e uma linha (use 1281, 1301 ou "
+                                 "1281-1301)" % tok)
+        return sorted(set(out))
+
+    # ---- Apagar ruidos e derivados (VSG e PLOT) ---------------------------
+    @staticmethod
+    def _pathSize(p):
+        if os.path.isdir(p):
+            tot = 0
+            for root, _, names in os.walk(p):
+                for n in names:
+                    try:
+                        tot += os.path.getsize(os.path.join(root, n))
+                    except OSError:
+                        pass
+            return tot
+        try:
+            return os.path.getsize(p)
+        except OSError:
+            return 0
+
+    def _noiseDerived(self, path):
+        """ What belongs to one noise file: dict(noise=[file, .json],
+        vsg=[NOISE/VSG/<nome>, <nome>_e_outros], plot=[NOISE/PLOT/<nome>_*]).
+        Only existing paths. """
+        base = os.path.join(self.output_dir or self.input_dir or APP_DIR, NOISE_DIR)
+        stem = os.path.splitext(os.path.basename(path))[0]
+        side = os.path.splitext(path)[0] + '.json'
+        out = dict(noise=[p for p in (path, side) if os.path.exists(p)],
+                   vsg=[], plot=[])
+        for name in (stem, stem + '_e_outros'):
+            d = os.path.join(base, VSG_DIR, name)
+            if os.path.isdir(d):
+                out['vsg'].append(d)
+        pdir = os.path.join(base, 'PLOT')
+        try:
+            names = sorted(os.listdir(pdir))
+        except OSError:
+            names = []
+        out['plot'] = [os.path.join(pdir, n) for n in names
+                       if n.startswith(stem + '_')
+                       and os.path.isfile(os.path.join(pdir, n))]
+        return out
+
+    def _noiseOrphans(self, cat):
+        """ VSG folders and PLOT files whose noise no longer exists. """
+        base = os.path.join(self.output_dir or self.input_dir or APP_DIR, NOISE_DIR)
+        stems = [os.path.splitext(os.path.basename(e['path']))[0] for e in cat]
+        out = dict(noise=[], vsg=[], plot=[])
+        vdir = os.path.join(base, VSG_DIR)
+        for n in sorted(os.listdir(vdir)) if os.path.isdir(vdir) else []:
+            key = n[:-len('_e_outros')] if n.endswith('_e_outros') else n
+            if os.path.isdir(os.path.join(vdir, n)) and key not in stems:
+                out['vsg'].append(os.path.join(vdir, n))
+        pdir = os.path.join(base, 'PLOT')
+        for n in sorted(os.listdir(pdir)) if os.path.isdir(pdir) else []:
+            if os.path.isfile(os.path.join(pdir, n)) and \
+                    not any(n.startswith(s + '_') for s in stems):
+                out['plot'].append(os.path.join(pdir, n))
+        return out
+
+    def deleteNoiseFiles(self):
+        """ Dialog: list of the noise files (NOISE/FONTE, NOISE/MICROSSISMO)
+        with what was made from them (VSGs in NOISE/VSG/<nome>, .cseis of the
+        plots in NOISE/PLOT/<nome>_*); deletes the checked ones after a
+        confirmation. Optionally keeps the noise and deletes only the
+        derived files. """
+        cat = self._noiseCatalog()
+        kinds = dict(NOISE_FILE_KINDS)
+        entries = []
+        for e in cat:
+            entries.append(dict(label="%s   [%s]   %s" % (
+                os.path.basename(e['path']), kinds.get(e['kind'], e['kind']),
+                e['label']), groups=self._noiseDerived(e['path'])))
+        orph = self._noiseOrphans(cat)
+        if orph['vsg'] or orph['plot']:
+            entries.append(dict(label="(orfaos: VSG/PLOT cujo ruido ja foi apagado)",
+                                groups=orph))
+        if not entries:
+            QMessageBox.information(self, 'Apagar ruidos',
+                                    "Nenhum arquivo de ruido em %s." % self._noiseDir())
+            return
+
+        def mb(n):
+            return "%.1f MB" % (n / 1048576.0)
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Apagar ruidos e derivados (VSG, PLOT)')
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(
+            "Marque os ruidos a apagar. Junto vao os VSGs (NOISE/VSG/&lt;nome&gt;) "
+            "e os .cseis dos plots (NOISE/PLOT/&lt;nome&gt;_*) feitos a partir deles."))
+        lst = QListWidget()
+        lst.setMinimumWidth(900)
+        lst.setMinimumHeight(320)
+        for ent in entries:
+            g = ent['groups']
+            ent['size'] = {k: sum(self._pathSize(p) for p in v) for k, v in g.items()}
+            nv = sum(len(glob.glob(os.path.join(d, 'VSG_L*.cseis'))) for d in g['vsg'])
+            it = QListWidgetItem("%s\n      ruido %s   |   VSG: %d linha(s), %s   |   "
+                                 "PLOT: %d arquivo(s), %s" % (
+                ent['label'], mb(ent['size']['noise']), nv, mb(ent['size']['vsg']),
+                len(g['plot']), mb(ent['size']['plot'])))
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Unchecked)
+            it.setToolTip("\n".join(sum(g.values(), [])))
+            lst.addItem(it)
+        lay.addWidget(lst)
+        only = QCheckBox("Manter o ruido: apagar so os derivados (VSG e PLOT)")
+        lay.addWidget(only)
+        total = QLabel()
+        lay.addWidget(total)
+
+        def selected():
+            return [entries[i] for i in range(lst.count())
+                    if lst.item(i).checkState() == Qt.Checked]
+
+        def groups_of(ent):
+            keys = ('vsg', 'plot') if only.isChecked() else ('noise', 'vsg', 'plot')
+            return [(k, p) for k in keys for p in ent['groups'][k]]
+
+        def update(*_):
+            sel = selected()
+            n = sum(len(groups_of(e)) for e in sel)
+            sz = sum(ent['size'][k] for ent in sel for k in
+                     (('vsg', 'plot') if only.isChecked() else ('noise', 'vsg', 'plot')))
+            total.setText("Selecionado: %d ruido(s), %d item(ns), %s" % (len(sel), n, mb(sz)))
+            btn_del.setEnabled(n > 0)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        btn_all = bb.addButton("Marcar todos", QDialogButtonBox.ActionRole)
+        btn_none = bb.addButton("Desmarcar", QDialogButtonBox.ActionRole)
+        btn_del = bb.addButton("Apagar selecionados", QDialogButtonBox.DestructiveRole)
+        lay.addWidget(bb)
+
+        def check_all(state):
+            for i in range(lst.count()):
+                lst.item(i).setCheckState(state)
+        btn_all.clicked.connect(lambda: check_all(Qt.Checked))
+        btn_none.clicked.connect(lambda: check_all(Qt.Unchecked))
+        bb.rejected.connect(dlg.reject)
+        lst.itemChanged.connect(update)
+        only.toggled.connect(update)
+
+        def do_delete():
+            items = [p for ent in selected() for _, p in groups_of(ent)]
+            if not items:
+                return
+            sz = sum(self._pathSize(p) for p in items)
+            shown = "\n".join(os.path.basename(p) + ('/' if os.path.isdir(p) else '')
+                              for p in items[:25])
+            if len(items) > 25:
+                shown += "\n... e mais %d" % (len(items) - 25)
+            if QMessageBox.question(
+                    dlg, 'Apagar', "Apagar definitivamente %d item(ns) (%s)?\n\n%s"
+                    % (len(items), mb(sz), shown),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            # the VSG window keeps its files open (memmap): close it first
+            idx = self._vsgIndex
+            if idx is not None and any(os.path.abspath(idx.dir) == os.path.abspath(p)
+                                       for p in items):
+                if self._vsgWin is not None:
+                    self._vsgWin.close()
+                self._vsgIndex = None
+                for key in ('vsg_sources', 'vsg_receivers', 'vsg_master'):
+                    if key in self.layers:
+                        self._unloadLayer(key)
+            errors = []
+            for p in items:
+                try:
+                    if os.path.isdir(p):
+                        shutil.rmtree(p)
+                    elif os.path.exists(p):
+                        os.remove(p)
+                except OSError as e:
+                    errors.append("%s: %s" % (p, e))
+                self._noiseCatCache.pop(p, None)
+            if errors:
+                QMessageBox.warning(dlg, 'Apagar', "Nao foi possivel apagar:\n"
+                                    + "\n".join(errors[:20]))
+            self.statusBar().showMessage(
+                "Apagados %d item(ns), %s" % (len(items) - len(errors), mb(sz)), 8000)
+            dlg.accept()
+        btn_del.clicked.connect(do_delete)
+        update()
+        if dlg.exec_() == QDialog.Accepted:
+            self.deleteNoiseFiles()         # reopen with the updated list
+
+    def _noiseFileChooser(self, form, file_edit):
+        """ Rows 'Tipo de ruido' and 'Arquivo' of a noise dialog: the files
+        of the chosen kind (newest first); choosing one puts its path in
+        `file_edit` and emits its editingFinished (the dialogs that load
+        on the fly listen to it). The '...' button of the dialog still
+        picks any file(s). """
+        cfg = self.noiseSettings
+        cat = self._noiseCatalog()
+        kind_box, file_box = QComboBox(), QComboBox()
+        file_box.setMinimumContentsLength(40)
+        counts = {}
+        for e in cat:
+            counts[e['kind']] = counts.get(e['kind'], 0) + 1
+        for k, label in NOISE_FILE_KINDS:
+            if counts.get(k) or k != 'other':
+                kind_box.addItem("%s (%d)" % (label, counts.get(k, 0)), k)
+        form.addRow("Tipo de ruido:", kind_box)
+        form.addRow("Arquivo:", file_box)
+        cur = file_edit.text().strip()
+        start = next((e['kind'] for e in cat if e['path'] == cur), None) \
+            or cfg.get('file_kind') \
+            or next((k for k, _ in NOISE_FILE_KINDS if counts.get(k)), None)
+        i = kind_box.findData(start)
+        kind_box.setCurrentIndex(i if i >= 0 else 0)
+
+        def fill_files(keep=None):
+            file_box.blockSignals(True)
+            file_box.clear()
+            for e in cat:
+                if e['kind'] == kind_box.currentData():
+                    file_box.addItem(e['label'], e['path'])
+                    file_box.setItemData(file_box.count() - 1, e['path'],
+                                         Qt.ToolTipRole)
+            if file_box.count() == 0:
+                file_box.addItem("(nenhum arquivo deste tipo em NOISE)", None)
+            j = file_box.findData(keep) if keep else -1
+            file_box.setCurrentIndex(j if j >= 0 else 0)
+            file_box.blockSignals(False)
+
+        def on_file(_=None):
+            path = file_box.currentData()
+            if path and path != file_edit.text().strip():
+                file_edit.setText(path)
+                file_edit.editingFinished.emit()
+
+        def on_kind(_=None):
+            cfg['file_kind'] = kind_box.currentData()
+            fill_files()
+            on_file()
+        fill_files(keep=cur)
+        if not cur or cur not in [e['path'] for e in cat]:
+            if not os.path.isfile(self._noisePaths(cur)[0] if cur else ''):
+                on_file()               # stale/empty: take the newest
+        kind_box.currentIndexChanged.connect(on_kind)
+        file_box.currentIndexChanged.connect(on_file)
+        return kind_box, file_box
+
+    def _loadNoiseData(self, text):
+        """ noise.loadNoise + receiver X/Y/depth missing in the file taken
+        from the receivers layers (same id: line + node) -- first the one
+        the noise was modelled at (meta 'receivers'), then OBN, then PRM. """
+        paths = self._noisePaths(text)
+        if len(paths) > 1 and any(p.lower().endswith('.npz') for p in paths):
+            raise ValueError("so um .npz por vez (varios arquivos: so .cseis)")
+        data = noise.loadNoise(paths)
+        x, y, z = (np.asarray(data[k], dtype=float) for k in ('x', 'y', 'z'))
+        miss = np.isnan(x) | np.isnan(y) | np.isnan(z)
+        first = data['meta'].get('receivers')
+        order = sorted(NOISE_RECEIVERS, key=lambda k: k != first)
+        lines, obns = noise.lineObn(data['ids'])
+        for key in order:
+            if not miss.any():
+                break
+            if key not in self.layers:
+                continue
+            ids, rx, ry, rz = self._receiverArrays(key)
+            ln2, ob2 = noise.lineObn(ids)
+            where = {(a, b): i for i, (a, b) in enumerate(zip(ln2, ob2))}
+            for i in np.flatnonzero(miss):
+                j = where.get((lines[i], obns[i]))
+                if j is None:
+                    continue
+                if np.isnan(x[i]) or np.isnan(y[i]):
+                    x[i], y[i] = rx[j], ry[j]
+                if np.isnan(z[i]):
+                    z[i] = rz[j]
+            miss = np.isnan(x) | np.isnan(y) | np.isnan(z)
+        bad = np.isnan(x) | np.isnan(y)
+        if bad.any():
+            raise ValueError(
+                "%d traco(s) sem coordenadas (ex.: %s) -- o arquivo nao tem rec_x/"
+                "rec_y e o node nao foi achado nas camadas OBN/PRM receivers (carregue-a)."
+                % (int(bad.sum()), data['ids'][int(np.flatnonzero(bad)[0])]))
+        z[np.isnan(z)] = 0.0
+        data.update(x=x, y=y, z=z)
+        return data
+
+    def _receiverArrays(self, key):
+        """ (ids, x, y, depth) of the receivers of layer `key` (OBN or PRM
+        receivers) with a valid depth; a receiver without id gets
+        '0000P<nnnn>' (line 0, node = its position). """
+        ids, xs, ys, zs = [], [], [], []
+        for n, f in enumerate(self.layers[key].getFeatures(), 1):
+            g = f.geometry()
+            try:
+                z = abs(float(f['depth']))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if g is None or g.isEmpty() or math.isnan(z):
+                continue
+            pt = g.asPoint()
+            rid = f['id']
+            ids.append(str(rid) if rid not in (None, '') and str(rid) != 'NULL'
+                       else '0000P%04d' % n)
+            xs.append(pt.x())
+            ys.append(pt.y())
+            zs.append(z)
+        return ids, xs, ys, zs
+
+    def _noiseReceiverKeys(self):
+        """Loaded receiver layers the noise can be modelled at."""
+        return [k for k in NOISE_RECEIVERS if k in self.layers]
+
+    def _needReceivers(self, title):
+        if self._noiseReceiverKeys():
+            return True
+        QMessageBox.warning(self, title,
+            "Carregue antes a camada OBN receivers ou PRM receivers "
+            "(Load layers > New ascii layers).")
+        return False
+
+    def pickNoiseSource(self):
+        """Modelagem de Ruido > clicar no mapa: next click = source X/Y."""
+        if not self._needReceivers('Gerar ruido'):
+            return
+        self._prevMapTool = self.map_canvas.mapTool()
+        self.map_canvas.setMapTool(self.tool_noisepick)
+        self.statusbar.showMessage(
+            "Clique no mapa a posicao da fonte de ruido (Esc cancela)", 15000)
+
+    def pickMicroseismLine(self):
+        """ Gerar microssismo > 'Mapa...': the next click picks the
+        receiver line (Ctrl+click adds/removes it); then the dialog reopens. """
+        if not self._needReceivers('Gerar microssismo'):
+            return
+        if self.map_canvas.mapTool() is not self.tool_mslinepick:
+            self._prevMapTool = self.map_canvas.mapTool()
+        self.map_canvas.setMapTool(self.tool_mslinepick)
+        self.statusbar.showMessage(
+            "Microssismo: clique um receptor da linha (Ctrl+clique soma a "
+            "linha as ja escolhidas)", 20000)
+
+    def _showMicroseismLines(self, key, lines, path=''):
+        """ Layer 'ms_lines': one polyline per receiver line chosen for the
+        microseism (receivers of layer `key` joined in node order). It is
+        on this feature that Plotar VSG picks the virtual source. Empty
+        `lines` removes it. """
+        if not lines:
+            if 'ms_lines' in self.layers:
+                self._unloadLayer('ms_lines')
+                self.refreshCanvas()
+            return
+        if key not in self.layers:
+            return
+        ids, xs, ys, _ = self._receiverArrays(key)
+        if not ids:
+            return
+        lin, obn = noise.lineObn(ids)
+        xs, ys = np.asarray(xs), np.asarray(ys)
+        lay = self._memLayer('LineString', [
+            ('linha', QVariant.Int), ('receptores', QVariant.Int),
+            ('comprimento_m', QVariant.Double)])
+        feats, got = [], []
+        for L in lines:
+            sel = np.flatnonzero(lin == L)
+            if len(sel) < 2:
+                continue
+            sel = sel[np.argsort(obn[sel])]
+            pts = [QgsPointXY(float(xs[i]), float(ys[i])) for i in sel]
+            f = QgsFeature(lay.fields())
+            g = QgsGeometry.fromPolylineXY(pts)
+            f.setGeometry(g)
+            f.setAttributes([int(L), int(len(sel)), round(g.length(), 1)])
+            feats.append(f)
+            got.append(int(L))
+        if not feats:
+            return
+        lay.dataProvider().addFeatures(feats)
+        lay.updateExtents()
+        rec = 'PRM' if key == 'prm_receivers' else 'OBN'
+        self._addGeneratedLayer(
+            'ms_lines', 'Linha(s) do microssismo -- %s (%s)'
+            % (", ".join(map(str, got)), rec), lay, path or '', 'line',
+            style=dict(color=QColor('#ff7f00'), width=1.2))
+        self.refreshCanvas()
+
+    def _msLinePicked(self, point, button=None):
+        self.map_canvas.setMapTool(self._prevMapTool or self.tool_pan_tool)
+        cfg = self.noiseSettings
+        keys = self._noiseReceiverKeys()
+        key = cfg.get('receivers') if cfg.get('receivers') in keys else keys[0]
+        ids, xs, ys, _ = self._receiverArrays(key)
+        if ids:
+            d = np.hypot(np.asarray(xs) - point.x(), np.asarray(ys) - point.y())
+            i = int(np.argmin(d))
+            tol = 30 * self.map_canvas.mapUnitsPerPixel()
+            if d[i] > tol:
+                self.statusbar.showMessage(
+                    "Nenhum receptor de %s perto do clique (mais proximo a "
+                    "%.0f m)" % (LAYER_DEFS[key]['title'], d[i]), 10000)
+            else:
+                line = int(noise.lineObn([ids[i]])[0][0])
+                try:
+                    cur = self._parseLines(cfg.get('ms_lines') or '')
+                except ValueError:
+                    cur = []
+                if QApplication.keyboardModifiers() & Qt.ControlModifier:
+                    cur = sorted(set(cur) ^ {line})
+                else:
+                    cur = [line]
+                cfg['ms_lines'] = ", ".join(str(k) for k in cur)
+                self._saveParams()
+                self._showMicroseismLines(key, cur)
+        self.generateMicroseism()
+
+    def _noisePicked(self, point, button=None):
+        self.map_canvas.setMapTool(self._prevMapTool or self.tool_pan_tool)
+        self.generateNoise((point.x(), point.y()))
+
+    def generateNoise(self, xy=None):
+        """ Modelagem de Ruido > Gerar ruido: dialog with the source
+        (position in the water column, kind of noise) and the recording
+        (duration, sampling, sound speed, SNR, ghost); the traces of every
+        OBN are written to <Work Directory>/NOISE/*.cseis (+ .json with the
+        parameters) and the source is
+        shown on the map. """
+        title = 'Gerar ruido'
+        if not self._needReceivers(title):
+            return
+        cfg = self.noiseSettings
+        keys = self._noiseReceiverKeys()
+        rcv = {}                      # current receivers: key, ids, x, y, z
+
+        def set_receivers(key):
+            ids_, rx_, ry_, rz_ = self._receiverArrays(key)
+            rcv.update(key=key, ids=ids_, rx=rx_, ry=ry_, rz=rz_)
+        set_receivers(cfg['receivers'] if cfg['receivers'] in keys else keys[0])
+        if len(keys) == 1 and len(rcv['ids']) < 3:
+            QMessageBox.warning(self, title, "Menos de 3 receptores com "
+                                "profundidade em %s." % LAYER_DEFS[rcv['key']]['title'])
+            return
+        rx, ry = rcv['rx'], rcv['ry']
+        if xy is None:
+            xy = (cfg['x'], cfg['y']) if cfg['x'] is not None else (
+                sum(rx) / len(rx), sum(ry) / len(ry))
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Modelagem de ruido -- fonte na lamina d'agua")
+        form = QFormLayout(dlg)
+        rcv_combo = QComboBox()
+        for k in keys:
+            rcv_combo.addItem(LAYER_DEFS[k]['title'], k)
+        rcv_combo.setCurrentIndex(max(0, rcv_combo.findData(rcv['key'])))
+        rcv_combo.setToolTip("Posicoes (X, Y, profundidade) onde o ruido e "
+                             "registrado")
+        form.addRow("Receptores:", rcv_combo)
+
+        def spin(val, lo, hi, dec, suffix):
+            sb = QDoubleSpinBox()
+            sb.setRange(lo, hi)
+            sb.setDecimals(dec)
+            sb.setSuffix(suffix)
+            sb.setValue(val)
+            return sb
+        kind = QComboBox()
+        for k, label in noise.NOISE_TYPES.items():
+            kind.addItem(label, k)
+        kind.setCurrentIndex(max(0, kind.findData(cfg['kind'])))
+        form.addRow("Tipo de ruido:", kind)
+        sx = spin(xy[0], -1e8, 1e8, 1, " m")
+        sy = spin(xy[1], -1e8, 1e8, 1, " m")
+        sz = spin(cfg['depth'], 0.0, 12000.0, 1, " m")
+        water = QLabel()
+
+        def show_water(*_):
+            rx, ry, rz, ids = rcv['rx'], rcv['ry'], rcv['rz'], rcv['ids']
+            if not ids:
+                water.setText("<i>nenhum receptor com profundidade</i>")
+                return
+            k = min(range(len(rx)), key=lambda i: (rx[i] - sx.value()) ** 2
+                    + (ry[i] - sy.value()) ** 2)
+            dist = math.hypot(rx[k] - sx.value(), ry[k] - sy.value())
+            water.setText("<i>Receptor mais proximo (%s, a %.0f m): lamina "
+                          "d'agua %.1f m</i>" % (ids[k], dist, rz[k]))
+        for w in (sx, sy):
+            w.valueChanged.connect(show_water)
+        show_water()
+        form.addRow("Fonte X:", sx)
+        form.addRow("Fonte Y:", sy)
+        form.addRow("Profundidade da fonte:", sz)
+        form.addRow("", water)
+        f0 = spin(cfg['f0'], 0.1, 500.0, 2, " Hz")
+        f0.setToolTip("Broca/gerador: fundamental dos tons; navio: taxa de pa")
+        form.addRow("Frequencia fundamental:", f0)
+        fmin = spin(cfg['fmin'], 0.1, 1000.0, 1, " Hz")
+        fmax = spin(cfg['fmax'], 0.5, 2000.0, 1, " Hz")
+        band = QHBoxLayout()
+        band.addWidget(fmin)
+        band.addWidget(QLabel("a"))
+        band.addWidget(fmax)
+        form.addRow("Banda:", band)
+        dur = spin(cfg['duration'], 1.0, 36000.0, 0, " s")
+        form.addRow("Duracao:", dur)
+        fs = spin(cfg['fs'], 10.0, 4000.0, 0, " Hz")
+        form.addRow("Amostragem:", fs)
+        c = spin(cfg['c'], 1300.0, 1700.0, 0, " m/s")
+        form.addRow("Velocidade do som:", c)
+        snr = spin(cfg['snr'], -40.0, 60.0, 1, " dB")
+        snr.setToolTip("Relacao sinal/ruido local (independente em cada OBN)")
+        form.addRow("SNR em cada OBN:", snr)
+        ghost = QCheckBox("Reflexao na superficie (ghost, R = -1)")
+        ghost.setChecked(bool(cfg['ghost']))
+        form.addRow("", ghost)
+        size_lbl = QLabel()
+
+        def show_size(*_):
+            n = len(rcv['ids'])
+            mb = n * dur.value() * fs.value() * 4 / 1e6
+            size_lbl.setText("<i>%d receptores x %.0f amostras = %.0f MB em "
+                             "memoria</i>" % (n, dur.value() * fs.value(), mb))
+        dur.valueChanged.connect(show_size)
+        fs.valueChanged.connect(show_size)
+        show_size()
+
+        def on_receivers(_):
+            set_receivers(rcv_combo.currentData())
+            show_water()
+            show_size()
+        rcv_combo.currentIndexChanged.connect(on_receivers)
+        form.addRow("", size_lbl)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.button(QDialogButtonBox.Ok).setText("Gerar")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        ids, rx, ry, rz = rcv['ids'], rcv['rx'], rcv['ry'], rcv['rz']
+        if len(ids) < 3:
+            QMessageBox.warning(self, title, "Menos de 3 receptores com "
+                                "profundidade em %s." % LAYER_DEFS[rcv['key']]['title'])
+            return
+        if fmax.value() <= fmin.value() or fmax.value() >= fs.value() / 2:
+            QMessageBox.warning(self, title,
+                "Banda invalida: precisa fmin < fmax < amostragem/2 (%.0f Hz)."
+                % (fs.value() / 2))
+            return
+        cfg.update(kind=kind.currentData(), x=sx.value(), y=sy.value(),
+                   depth=sz.value(), f0=f0.value(), fmin=fmin.value(),
+                   fmax=fmax.value(), duration=dur.value(), fs=fs.value(),
+                   c=c.value(), snr=snr.value(), ghost=ghost.isChecked(),
+                   receivers=rcv['key'])
+        self._saveParams()
+        if len(ids) * dur.value() * fs.value() * 4 > 2e9:
+            QMessageBox.warning(self, title, "Grande demais (> 2 GB): reduza a "
+                                "duracao ou a amostragem.")
+            return
+        base = self._noiseDir()
+        if base is None:
+            return
+        out_dir = os.path.join(base, FONTE_DIR)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, title, "Nao foi possivel criar %s:\n%s"
+                                % (out_dir, e))
+            return
+
+        progress = QProgressDialog("Propagando o ruido ate os receptores (%s)..."
+                                   % LAYER_DEFS[rcv['key']]['title'], "Cancelar",
+                                   0, len(ids), self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+
+        def on_progress(i, n):
+            if i % 10 == 0 or i == n:
+                progress.setValue(i)
+                QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        src = (cfg['x'], cfg['y'], cfg['depth'])
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            traces = noise.simulate(rx, ry, rz, src, cfg['kind'], cfg['duration'],
+                                    cfg['fs'], cfg['c'], cfg['fmin'], cfg['fmax'],
+                                    cfg['f0'], cfg['snr'], cfg['ghost'],
+                                    progress=on_progress)
+            if traces is None:
+                return
+            stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+            tag = 'prm_' if rcv['key'] == 'prm_receivers' else ''
+            path = os.path.join(out_dir, 'ruido_%s%s_%s.cseis'
+                                % (tag, cfg['kind'], stamp))
+            meta = dict(cfg, source=list(src), created=stamp)
+            noise.saveCseis(path, traces, ids, rx, ry, rz, cfg['fs'], meta)
+        finally:
+            progress.close()
+            QApplication.restoreOverrideCursor()
+        cfg['last_file'] = path
+        self._saveParams()
+        self._showNoiseSource(src, path, cfg['kind'])
+        self.refreshCanvas()
+        QMessageBox.information(self, title, "\n".join([
+            "Ruido gerado: %s" % noise.NOISE_TYPES[cfg['kind']],
+            "Fonte: X %.1f  Y %.1f  profundidade %.1f m" % src,
+            "%d receptores (%s) x %.0f s a %.0f Hz (%d amostras)"
+            % (len(ids), LAYER_DEFS[rcv['key']]['title'], cfg['duration'],
+               cfg['fs'], traces.shape[1]),
+            "Arquivo: %s" % path,
+            "",
+            "Calcule a direcao em Computation > Direcao do ruido."]))
+
+    def generateMicroseism(self):
+        """ Modelagem de Ruido > Gerar microssismo: ambient noise from the
+        sea surface (noise.simulateMicroseism) -- swell microseism + local
+        sea, guided acoustic modes of the water layer, Scholte (direct, with
+        its exp(-gamma h) coupling, and optionally converted from the modes)
+        and optional near-vertical reverberation -- recorded at the OBN/PRM
+        receivers, written to <Work Directory>/NOISE/MICROSSISMO. """
+        title = 'Gerar microssismo'
+        if not self._needReceivers(title):
+            return
+        cfg = self.noiseSettings
+        P = 'ms_'
+        keys = self._noiseReceiverKeys()
+        rcv = {}
+
+        lines_edit = QLineEdit(cfg.get(P + 'lines') or '')
+
+        def set_receivers(key):
+            ids_, rx_, ry_, rz_ = self._receiverArrays(key)
+            rcv.update(key=key, all=(ids_, rx_, ry_, rz_),
+                       all_lines=noise.lineObn(ids_)[0] if len(ids_) else
+                       np.zeros(0, int))
+            select_lines()
+
+        def select_lines():
+            """ Only the receiver lines typed in 'Linhas' (empty = all). """
+            ids_, rx_, ry_, rz_ = rcv['all']
+            try:
+                want = self._parseLines(lines_edit.text())
+                rcv['lines_err'] = None
+            except ValueError as e:
+                want, rcv['lines_err'] = [], str(e)
+            if want:
+                m = np.isin(rcv['all_lines'], want)
+                ids_ = [i for i, k in zip(ids_, m) if k]
+                rx_, ry_, rz_ = (np.asarray(a)[m] for a in (rx_, ry_, rz_))
+            rcv.update(ids=ids_, rx=rx_, ry=ry_, rz=rz_, lines=want)
+        set_receivers(cfg['receivers'] if cfg['receivers'] in keys else keys[0])
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Modelagem de ruido -- microssismo (swell, mar local, "
+                           "modos guiados e Scholte)")
+        outer = QVBoxLayout(dlg)
+        cols = QHBoxLayout()
+        outer.addLayout(cols)
+        left, right = QFormLayout(), QFormLayout()
+        cols.addLayout(left)
+        cols.addSpacing(16)
+        cols.addLayout(right)
+
+        def spin(key, lo, hi, dec, suffix, special=None, tip=None):
+            sb = QDoubleSpinBox()
+            sb.setRange(lo, hi)
+            sb.setDecimals(dec)
+            sb.setSuffix(suffix)
+            if special:
+                sb.setSpecialValueText(special)
+            v = cfg.get(P + key)
+            sb.setValue(noise.MICRO_DEFAULTS.get(key) or 0.0 if v is None else v)
+            if tip:
+                sb.setToolTip(tip)
+            return sb
+
+        def header(form, text):
+            form.addRow(QLabel("<b>%s</b>" % text))
+
+        rcv_combo = QComboBox()
+        for k in keys:
+            rcv_combo.addItem(LAYER_DEFS[k]['title'], k)
+        rcv_combo.setCurrentIndex(max(0, rcv_combo.findData(rcv['key'])))
+        left.addRow("Receptores:", rcv_combo)
+        lines_edit.setPlaceholderText("todas  (ex.: 1281  ou  1281, 1301  ou  1281-1301)")
+        lines_edit.setToolTip(
+            "Modela so estas linhas de receptores (vazio = todas). Com menos "
+            "receptores cabe um registro bem mais longo (ex. 1281 com 30-60 "
+            "min), que e o que da resolucao a D(f, c).")
+        PICK_LINE = 2                   # dlg.done() code of 'Mapa...'
+        pick_btn = QPushButton("Mapa...")
+        pick_btn.setToolTip(
+            "Fecha o dialogo (os valores ficam guardados): clique no mapa um "
+            "receptor da linha e o dialogo volta com ela. Ctrl+clique soma a "
+            "linha as ja escritas (ou tira, se ja estiver).")
+        pick_btn.clicked.connect(lambda: dlg.done(PICK_LINE))
+        lrow = QHBoxLayout()
+        lrow.addWidget(lines_edit, 1)
+        lrow.addWidget(pick_btn)
+        left.addRow("Linhas:", lrow)
+
+        header(left, "Swell (microssismo)")
+        hs1 = spin('hs1', 0.0, 30.0, 2, " m", tip="Altura significativa do swell 1")
+        az1 = spin('az1', 0.0, 360.0, 1, " graus",
+                   tip="Direcao de onde vem o swell 1 (N = 0, horario)")
+        hs2 = spin('hs2', 0.0, 30.0, 2, " m", tip="Altura significativa do swell 2")
+        angle = spin('angle', 0.0, 180.0, 1, " graus",
+                     tip="Angulo entre as direcoes dos dois swells = π − δ "
+                         "(δ = desvio da oposicao): 180 = opostos")
+        tp = spin('tp', 2.0, 30.0, 1, " s",
+                  tip="Periodo de pico do swell; microssismo em fs = 2f = 2/T")
+        spread = spin('spread', 1.0, 180.0, 1, " graus",
+                      tip="Espalhamento direcional de cada lobulo de energia")
+        iso = spin('iso', 0.0, 1.0, 2, "",
+                   tip="Fracao isotropica do campo (1 = ruido difuso ideal)")
+        primary = spin('primary', 0.0, 10.0, 2, "",
+                       tip="Peso do microssismo primario (em 1/Tp)")
+        left.addRow("Hs swell 1:", hs1)
+        left.addRow("Direcao swell 1 (de onde vem):", az1)
+        left.addRow("Hs swell 2:", hs2)
+        left.addRow("Angulo entre os swells (π − δ):", angle)
+        left.addRow("T (periodo de pico do swell):", tp)
+        left.addRow("Espalhamento direcional:", spread)
+        left.addRow("Fracao isotropica:", iso)
+        left.addRow("Peso microssismo primario:", primary)
+
+        header(left, "Mar local (vento, ondas curtas)")
+        local_db = spin('local_db', -100.0, 40.0, 1, " dB", "desligado",
+                        tip="Nivel em relacao ao pico do swell (amplitude). "
+                            "Mantem a banda dos modos guiados (0,5-3 Hz) "
+                            "energetica mesmo em dia calmo. -100 = desligado")
+        local_fmin = spin('local_fmin', 0.01, 50.0, 2, " Hz")
+        local_fmax = spin('local_fmax', 0.02, 100.0, 2, " Hz")
+        lband = QHBoxLayout()
+        lband.addWidget(local_fmin)
+        lband.addWidget(QLabel("a"))
+        lband.addWidget(local_fmax)
+        local_p = spin('local_p', 0.0, 5.0, 2, "",
+                       tip="Inclinacao: amplitude ~ f^-p (0 = plano)")
+        left.addRow("Nivel do mar local:", local_db)
+        left.addRow("Banda do mar local:", lband)
+        left.addRow("Inclinacao (f^-p):", local_p)
+
+        header(left, "Registro")
+        dur = spin('duration', 10.0, 36000.0, 0, " s")
+        fs = spin('fs', 1.0, 1000.0, 1, " Hz")
+        fmin = spin('fmin', 0.001, 100.0, 3, " Hz")
+        fmax = spin('fmax', 0.01, 500.0, 3, " Hz")
+        band = QHBoxLayout()
+        band.addWidget(fmin)
+        band.addWidget(QLabel("a"))
+        band.addWidget(fmax)
+        snr = spin('snr', -40.0, 80.0, 1, " dB",
+                   tip="Ruido local independente em cada receptor")
+        left.addRow("Duracao:", dur)
+        left.addRow("Amostragem:", fs)
+        left.addRow("Banda:", band)
+        left.addRow("SNR em cada receptor:", snr)
+
+        header(right, "Lamina d'agua -- modos acusticos guiados")
+        c_w = spin('c_w', 1300.0, 1700.0, 0, " m/s")
+        rho_w = spin('rho_w', 900.0, 1100.0, 0, " kg/m3")
+        depth = spin('depth', 0.0, 12000.0, 1, " m", "mediana dos receptores")
+        n_modes = QSpinBox()
+        n_modes.setRange(0, noise.MAX_MODES)
+        n_modes.setSpecialValueText("automatico (cortes < fmax)")
+        n_modes.setValue(int(cfg.get(P + 'n_modes') or 0))
+        w_water = spin('w_water', 0.0, 10.0, 2, "",
+                       tip="Peso dos modos guiados (0 = sem)")
+        right.addRow("αw (velocidade da agua):", c_w)
+        right.addRow("ρ (densidade da agua):", rho_w)
+        right.addRow("h (lamina d'agua):", depth)
+        right.addRow("Modos guiados n:", n_modes)
+        right.addRow("Peso dos modos:", w_water)
+
+        header(right, "Fundo oceanico")
+        vp_b = spin('vp_b', 1300.0, 6000.0, 0, " m/s",
+                    tip="Vp efetivo do fundo (alpha_b): corte e velocidade "
+                        "maxima dos modos (Mero: 2070-2210 m/s)")
+        rho_b = spin('rho_b', 1000.0, 3500.0, 0, " kg/m3")
+        right.addRow("αb (Vp efetivo do fundo):", vp_b)
+        right.addRow("ρb (densidade do fundo):", rho_b)
+
+        header(right, "Onda Scholte")
+        sch_model = QComboBox()
+        sch_model.addItem("Tabela f:c (picks)", 'table')
+        sch_model.addItem("Modelo Vs(z) = Vs0 + g z", 'vs')
+        sch_model.setCurrentIndex(max(0, sch_model.findData(cfg.get(P + 'sch_model'))))
+        sch_table = QLineEdit(cfg.get(P + 'sch_table') or noise.SCHOLTE_TABLE_MERO)
+        sch_table.setToolTip("Pares frequencia:velocidade de fase (Hz:m/s), "
+                             "interpolados em log f. Padrao: linha 1281 de Mero")
+        reset_tab = QPushButton("Mero")
+        reset_tab.setToolTip("Volta a tabela da linha 1281 de Mero")
+        reset_tab.clicked.connect(
+            lambda: sch_table.setText(noise.SCHOLTE_TABLE_MERO))
+        trow = QHBoxLayout()
+        trow.addWidget(sch_table, 1)
+        trow.addWidget(reset_tab)
+        vs0 = spin('vs0', 20.0, 3500.0, 0, " m/s", tip="Vs no fundo do mar")
+        vs_grad = spin('vs_grad', 0.0, 50.0, 2, " 1/s",
+                       tip="Gradiente de Vs com a profundidade (m/s por m)")
+        vs_max = spin('vs_max', 20.0, 4000.0, 0, " m/s",
+                      tip="Vs maxima em profundidade")
+        w_scholte = spin('w_scholte', 0.0, 10.0, 2, "",
+                         tip="Peso da Scholte excitada diretamente (0 = sem)")
+        coupling = QCheckBox("Acoplamento direto Edir,Sch ∝ e^(−2γh)")
+        coupling.setChecked(bool(cfg.get(P + 'sch_coupling', True)))
+        coupling.setToolTip("A Scholte e evanescente na agua: a fonte na "
+                            "superficie so a excita perto do pico do microssismo")
+        right.addRow("Dispersao cSch(fs):", sch_model)
+        right.addRow("Tabela fs:cSch:", trow)
+        right.addRow("Vs no fundo:", vs0)
+        right.addRow("Gradiente de Vs:", vs_grad)
+        right.addRow("Vs maxima:", vs_max)
+        right.addRow("Peso da Scholte direta:", w_scholte)
+        right.addRow("", coupling)
+        conv_level = spin('conv_level', 0.0, 10.0, 2, "", "desligada",
+                          tip="Scholte gerada pela conversao dos modos guiados "
+                              "numa heterogeneidade lateral (acima do 1o corte)")
+        conv_az = spin('conv_az', 0.0, 360.0, 1, " graus",
+                       tip="De onde chega a Scholte convertida (Mero linha "
+                           "1281: ESE = 112,5)")
+        conv_spread = spin('conv_spread', 1.0, 180.0, 1, " graus")
+        right.addRow("Scholte por conversao:", conv_level)
+        right.addRow("  chega de:", conv_az)
+        right.addRow("  espalhamento:", conv_spread)
+
+        header(right, "Reverberacao vertical (opcional)")
+        w_vert = spin('w_vert', 0.0, 10.0, 2, "", "desligada",
+                      tip="Parte quase vertical (pre-critica) da fonte, "
+                          "ressoando entre superficie e fundo em cada no")
+        vert_c = spin('vert_c', 1500.0, 50000.0, 0, " m/s",
+                      tip="Velocidade aparente horizontal (ondas ingremes)")
+        right.addRow("Peso:", w_vert)
+        right.addRow("Velocidade aparente:", vert_c)
+
+        def update_sch(*_):
+            tab = sch_model.currentData() == 'table'
+            sch_table.setEnabled(tab)
+            reset_tab.setEnabled(tab)
+            for w in (vs0, vs_grad, vs_max):
+                w.setEnabled(not tab)
+            for w in (conv_az, conv_spread):
+                w.setEnabled(conv_level.value() > 0)
+            vert_c.setEnabled(w_vert.value() > 0)
+            for w in (local_fmin, local_fmax, local_p):
+                w.setEnabled(local_db.value() > -99)
+        sch_model.currentIndexChanged.connect(update_sch)
+        for w in (conv_level, w_vert, local_db):
+            w.valueChanged.connect(update_sch)
+        update_sch()
+
+        info = QLabel()
+        info.setWordWrap(True)
+        outer.addWidget(info)
+
+        def water_depth():
+            if depth.value() > 0:
+                return depth.value()
+            return float(np.median(rcv['rz'])) if len(rcv['rz']) else 0.0
+
+        def scholte_c(fq):
+            try:
+                return float(noise.scholteDispersion(
+                    [fq], sch_model.currentData(), sch_table.text(), vs0.value(),
+                    vs_grad.value(), vs_max.value())[0])
+            except ValueError:
+                return None
+
+        def show_info(*_):
+            H = water_depth()
+            f2 = 2.0 / tp.value()
+            txt = ["Microssismo em <b>f<sub>s</sub> = 2/T = %.3f Hz</b>" % f2]
+            cut = noise.modeCutoffs(H, c_w.value(), vp_b.value(),
+                                    n_modes.value(), fmax.value())
+            if vp_b.value() <= c_w.value():
+                txt.append("<font color='#c00000'>&alpha;<sub>b</sub> &lt;= &alpha;<sub>w</sub>: sem "
+                           "modos guiados</font>")
+            elif cut:
+                txt.append("h = %.0f m: %d modo(s) guiado(s), cortes f<sub>n</sub> = %s Hz" % (
+                    H, len(cut), ", ".join("%.2f" % x for x in cut[:8])
+                    + (" ..." if len(cut) > 8 else "")))
+            else:
+                txt.append("h = %.0f m: nenhum corte f<sub>n</sub> abaixo de fmax" % H)
+            cs = scholte_c(f2)
+            if cs is None:
+                txt.append("<font color='#c00000'>tabela da Scholte invalida "
+                           "(use f:c, f:c, ...)</font>")
+            else:
+                e = float(noise.scholteCoupling(f2, cs, H, c_w.value()) ** 2)
+                txt.append("Scholte em f<sub>s</sub>: c<sub>Sch</sub> = %.0f m/s "
+                           "(&lambda; %.0f m); E<sub>dir,Sch</sub> = "
+                           "e<sup>-2&gamma;h</sup> = %.0e" % (cs, cs / f2, e))
+            if w_vert.value() > 0 and H > 0:
+                rb = noise.bottomReflection(c_w.value(), rho_w.value(),
+                                            vp_b.value(), rho_b.value())
+                txt.append("reverberacao vertical: R<sub>b</sub> = %.2f, picos a "
+                           "cada %.3f Hz, multiplas a cada %.2f s"
+                           % (rb, c_w.value() / (2 * H), 2 * H / c_w.value()))
+            n = len(rcv['ids'])
+            mb = n * dur.value() * fs.value() * 4 / 1e6
+            if rcv.get('lines_err'):
+                txt.append("<font color='#c00000'>Linhas: %s</font>" % rcv['lines_err'])
+            elif rcv['lines']:
+                found = sorted(set(rcv['all_lines'].tolist()) & set(rcv['lines']))
+                miss = sorted(set(rcv['lines']) - set(found))
+                txt.append("Linhas %s" % (", ".join(map(str, found)) or '-') +
+                           (" -- <font color='#c00000'>nao existem: %s</font>"
+                            % ", ".join(map(str, miss[:10])) if miss else ""))
+            txt.append("%d receptores x %.0f amostras = %.0f MB%s"
+                       % (n, dur.value() * fs.value(), mb,
+                          " -- <font color='#c00000'>grande demais (&gt; 2 GB)</font>"
+                          if mb > 2000 else ""))
+            info.setText("<i>" + "<br>".join(txt) + "</i>")
+        for w in (tp, depth, c_w, vp_b, rho_w, rho_b, vs0, vs_grad, vs_max,
+                  dur, fs, fmax, w_vert):
+            w.valueChanged.connect(show_info)
+        n_modes.valueChanged.connect(show_info)
+        sch_model.currentIndexChanged.connect(show_info)
+        sch_table.textChanged.connect(show_info)
+
+        def on_receivers(_):
+            set_receivers(rcv_combo.currentData())
+            show_info()
+        rcv_combo.currentIndexChanged.connect(on_receivers)
+
+        def on_lines(_=None):
+            select_lines()
+            show_info()
+        lines_edit.textChanged.connect(on_lines)
+        show_info()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel |
+                                   QDialogButtonBox.RestoreDefaults, dlg)
+        buttons.button(QDialogButtonBox.Ok).setText("Gerar")
+        buttons.button(QDialogButtonBox.RestoreDefaults).setText("Padroes (Mero)")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+
+        def restore():
+            D = noise.MICRO_DEFAULTS
+            for key, w in (('hs1', hs1), ('az1', az1), ('hs2', hs2),
+                           ('angle', angle), ('tp', tp), ('spread', spread),
+                           ('iso', iso), ('primary', primary),
+                           ('local_db', local_db), ('local_fmin', local_fmin),
+                           ('local_fmax', local_fmax), ('local_p', local_p),
+                           ('duration', dur), ('fs', fs), ('fmin', fmin),
+                           ('fmax', fmax), ('snr', snr), ('c_w', c_w),
+                           ('rho_w', rho_w), ('depth', depth),
+                           ('w_water', w_water), ('vp_b', vp_b),
+                           ('rho_b', rho_b), ('vs0', vs0), ('vs_grad', vs_grad),
+                           ('vs_max', vs_max), ('w_scholte', w_scholte),
+                           ('conv_level', conv_level), ('conv_az', conv_az),
+                           ('conv_spread', conv_spread), ('w_vert', w_vert),
+                           ('vert_c', vert_c)):
+                w.setValue(D[key] or 0.0)
+            n_modes.setValue(int(D['n_modes']))
+            sch_model.setCurrentIndex(sch_model.findData(D['sch_model']))
+            sch_table.setText(D['sch_table'])
+            coupling.setChecked(bool(D['sch_coupling']))
+        buttons.button(QDialogButtonBox.RestoreDefaults).clicked.connect(restore)
+        outer.addWidget(buttons)
+        res = dlg.exec_()
+        if res not in (QDialog.Accepted, PICK_LINE):
+            return
+        vals = dict(duration=dur.value(), fs=fs.value(), fmin=fmin.value(),
+                    fmax=fmax.value(), hs1=hs1.value(), tp=tp.value(),
+                    az1=az1.value(), angle=angle.value(), hs2=hs2.value(),
+                    spread=spread.value(), iso=iso.value(),
+                    primary=primary.value(), local_db=local_db.value(),
+                    local_fmin=local_fmin.value(), local_fmax=local_fmax.value(),
+                    local_p=local_p.value(), c_w=c_w.value(),
+                    rho_w=rho_w.value(), depth=depth.value() or None,
+                    vp_b=vp_b.value(), rho_b=rho_b.value(),
+                    n_modes=n_modes.value(), w_water=w_water.value(),
+                    sch_model=sch_model.currentData(), sch_table=sch_table.text(),
+                    vs0=vs0.value(), vs_grad=vs_grad.value(),
+                    vs_max=vs_max.value(), w_scholte=w_scholte.value(),
+                    sch_coupling=coupling.isChecked(),
+                    conv_level=conv_level.value(), conv_az=conv_az.value(),
+                    conv_spread=conv_spread.value(), w_vert=w_vert.value(),
+                    vert_c=vert_c.value(), snr=snr.value())
+        cfg.update({P + k: v for k, v in vals.items()})
+        cfg[P + 'version'] = noise.MICRO_VERSION
+        cfg['receivers'] = rcv['key']
+        cfg[P + 'lines'] = lines_edit.text().strip()
+        self._saveParams()
+        if res == PICK_LINE:            # back here after the click
+            self.pickMicroseismLine()
+            return
+        ids, rx, ry, rz = rcv['ids'], rcv['rx'], rcv['ry'], rcv['rz']
+        if rcv.get('lines_err'):
+            QMessageBox.warning(self, title, "Linhas: %s" % rcv['lines_err'])
+            return
+        if len(ids) < 3:
+            QMessageBox.warning(self, title, "Menos de 3 receptores com "
+                                "profundidade em %s%s." % (
+                                    LAYER_DEFS[rcv['key']]['title'],
+                                    " nas linhas %s" % lines_edit.text()
+                                    if rcv['lines'] else ""))
+            return
+        if fmax.value() <= fmin.value() or fmax.value() >= fs.value() / 2:
+            QMessageBox.warning(self, title,
+                "Banda invalida: precisa fmin < fmax < amostragem/2 (%.2f Hz)."
+                % (fs.value() / 2))
+            return
+        if sch_model.currentData() == 'table':
+            try:
+                noise.parseScholteTable(sch_table.text())
+            except ValueError as e:
+                QMessageBox.warning(self, title, str(e))
+                return
+        if len(ids) * dur.value() * fs.value() * 4 > 2e9:
+            QMessageBox.warning(self, title, "Grande demais (> 2 GB): reduza a "
+                                "duracao ou a amostragem.")
+            return
+        base = self._noiseDir()
+        if base is None:
+            return
+        out_dir = os.path.join(base, MICRO_DIR)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, title, "Nao foi possivel criar %s:\n%s"
+                                % (out_dir, e))
+            return
+
+        progress = QProgressDialog("Microssismo: somando as ondas planas nos "
+                                   "receptores...", "Cancelar", 0, len(ids), self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+
+        def on_progress(i, n):
+            progress.setValue(i)
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            res = noise.simulateMicroseism(rx, ry, rz, progress=on_progress,
+                                           n_az=int(cfg.get(P + 'n_az') or 72),
+                                           **vals)
+            if res is None:
+                return
+            traces, minfo = res
+            stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+            tag = 'prm_' if rcv['key'] == 'prm_receivers' else ''
+            if rcv['lines']:
+                got = sorted(set(noise.lineObn(ids)[0].tolist()))
+                tag += ('L%04d_' % got[0] if len(got) == 1 else
+                        'L%04d-%04d_' % (got[0], got[-1]))
+            path = os.path.join(out_dir, 'microssismo_%s%s.cseis' % (tag, stamp))
+            meta = dict(vals, kind='microseism', c=vals['c_w'],
+                        receivers=rcv['key'], created=stamp,
+                        lines=sorted(set(noise.lineObn(ids)[0].tolist()))
+                        if rcv['lines'] else None,
+                        model_version=noise.MICRO_VERSION,
+                        water_depth=minfo['depth'], mode_cutoffs=minfo['cutoffs'],
+                        bottom_reflection=minfo['R_b'],
+                        scholte_coupling_peak=minfo['coupling_peak'],
+                        c_at_peak=minfo['c_at_peak'], wave_types=minfo['types'])
+            noise.saveCseis(path, traces, ids, rx, ry, rz, vals['fs'], meta)
+        except ValueError as e:
+            QMessageBox.warning(self, title, str(e))
+            return
+        finally:
+            progress.close()
+            QApplication.restoreOverrideCursor()
+        self._showMicroseismLines(rcv['key'], meta['lines'] or [], path)
+        cfg['last_file'] = path
+        self._saveParams()
+        lines = [
+            "Microssismo gerado (%s)." % ", ".join(minfo['types']),
+            "Swell 1: Hs %.1f m de %.0f graus; swell 2: Hs %.1f m a %.0f graus "
+            "do 1; Tp %.1f s -> pico em %.3f Hz"
+            % (vals['hs1'], vals['az1'], vals['hs2'], vals['angle'], vals['tp'],
+               minfo['f_peak']),
+            "Mar local: %s" % ("desligado" if vals['local_db'] <= -99 else
+                               "%.0f dB, %.2f-%.2f Hz, f^-%.1f"
+                               % (vals['local_db'], vals['local_fmin'],
+                                  vals['local_fmax'], vals['local_p'])),
+            "Lamina d'agua: %.0f m; %d modo(s) guiado(s), cortes %s Hz"
+            % (minfo['depth'], minfo['n_modes'],
+               ", ".join("%.2f" % x for x in minfo['cutoffs'][:8]) or '-'),
+            "Scholte no pico: acoplamento direto (energia) %.0e"
+            % minfo['coupling_peak']]
+        if minfo['c_at_peak']:
+            lines.append("Velocidade de fase no pico: " + ", ".join(
+                "%s %.0f m/s" % kv for kv in minfo['c_at_peak'].items()))
+        lines += ["%d receptores (%s) x %.0f s a %.1f Hz"
+                  % (len(ids), LAYER_DEFS[rcv['key']]['title'],
+                     vals['duration'], vals['fs']),
+                  "Arquivo: %s" % path]
+        QMessageBox.information(self, title, "\n".join(lines))
+
+    def _showNoiseLine(self, data, line, path, rec='OBN', master=None,
+                       sources=None):
+        """ Map layers of the receiver line chosen in Plotar ruido / VSG:
+        'noise_line' = the receivers of `line` (None: removed), and
+        'noise_line_master' = the master receiver (Plotar ruido, star) or
+        the virtual sources (VSG, `sources` indices). """
+        for key in ('noise_line', 'noise_line_master'):
+            if key in self.layers:
+                self._unloadLayer(key)
+        if data is None or line is None:
+            self.refreshCanvas()
+            return
+        lines, obns = noise.lineObn(data['ids'])
+        sel = np.flatnonzero(lines == line)
+        sel = sel[np.argsort(obns[sel])]
+        fields = [('id', QVariant.String), ('linha', QVariant.Int),
+                  ('receptor', QVariant.Int), ('profundidade', QVariant.Double)]
+
+        def layer_of(idx):
+            lay = self._memLayer('Point', fields)
+            feats = []
+            for i in idx:
+                f = QgsFeature(lay.fields())
+                f.setGeometry(QgsGeometry.fromPointXY(
+                    QgsPointXY(float(data['x'][i]), float(data['y'][i]))))
+                f.setAttributes([str(data['ids'][i]), int(lines[i]),
+                                 int(obns[i]), float(data['z'][i])])
+                feats.append(f)
+            lay.dataProvider().addFeatures(feats)
+            lay.updateExtents()
+            return lay
+        self._addGeneratedLayer(
+            'noise_line', 'Linha %d -- %d %ss' % (line, len(sel), rec),
+            layer_of(sel), path, 'point',
+            style=dict(color=QColor('#e6007e'), size=3.0, shape='circle'))
+        if master is not None:
+            self._addGeneratedLayer(
+                'noise_line_master', '%s mestre %d (linha %d)'
+                % (rec, obns[master], line), layer_of([master]), path, 'point',
+                style=dict(color=QColor('#ffd400'), size=6.0, shape='star'))
+        elif sources:
+            self._addGeneratedLayer(
+                'noise_line_master', 'Fontes virtuais -- linha %d (%d)'
+                % (line, len(sources)), layer_of(sources), path, 'point',
+                style=dict(color=QColor('#007a3d'), size=4.5, shape='star'))
+        self.refreshCanvas()
+
+    def _memLayer(self, geom, fields):
+        layer = QgsVectorLayer("%s?crs=%s" % (geom, self.projectCRS), 'mem', 'memory')
+        layer.dataProvider().addAttributes(
+            [QgsField(n, t) for n, t in fields])
+        layer.updateFields()
+        return layer
+
+    def _showNoiseSource(self, src, path, kind, key='noise_source',
+                         title='Fonte de ruido (modelada)', color='#d00000'):
+        layer = self._memLayer('Point', [('tipo', QVariant.String),
+                                         ('profundidade', QVariant.Double)])
+        f = QgsFeature(layer.fields())
+        f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(src[0], src[1])))
+        f.setAttributes([kind, float(src[2]) if len(src) > 2 else None])
+        layer.dataProvider().addFeatures([f])
+        layer.updateExtents()
+        self._addGeneratedLayer(key, title, layer, path, 'point',
+                                style=dict(color=QColor(color), size=5.0,
+                                           shape='star'))
+
+    def computeNoiseDirection(self):
+        """ Computation > Direcao do ruido: cross-correlation of every OBN
+        with its nearest neighbours (whitened, stacked over segments),
+        asymmetry causal/acausal -> one arrow per OBN pointing to the
+        noise, overall azimuth and, from the correlation peak lags, the
+        source position when it is close enough. """
+        title = 'Direcao do ruido'
+        cfg = self.noiseSettings
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Direcao do ruido -- assimetria da correlacao")
+        form = QFormLayout(dlg)
+        file_edit = QLineEdit(cfg.get('last_file') or '')
+        browse = QPushButton("...")
+        row = QHBoxLayout()
+        row.addWidget(file_edit, 1)
+        row.addWidget(browse)
+
+        browse.clicked.connect(lambda: self._pickNoiseFiles(dlg, file_edit))
+        self._noiseFileChooser(form, file_edit)
+        form.addRow("Arquivo(s) escolhido(s):", row)
+
+        def spin(val, lo, hi, dec, suffix, special=None):
+            sb = QDoubleSpinBox()
+            sb.setRange(lo, hi)
+            sb.setDecimals(dec)
+            sb.setSuffix(suffix)
+            if special:
+                sb.setSpecialValueText(special)
+            sb.setValue(val)
+            return sb
+        fmin = spin(cfg['dir_fmin'] or 0.0, 0.0, 1000.0, 3, " Hz", "do arquivo")
+        fmax = spin(cfg['dir_fmax'] or 0.0, 0.0, 2000.0, 3, " Hz", "do arquivo")
+        band = QHBoxLayout()
+        band.addWidget(fmin)
+        band.addWidget(QLabel("a"))
+        band.addWidget(fmax)
+        form.addRow("Banda:", band)
+        c = spin(cfg['dir_c'] or 0.0, 0.0, NOISE_C_RANGE[1], 0, " m/s", "do arquivo")
+        form.addRow("Velocidade do som:", c)
+        seg = spin(cfg['seg_len'], 1.0, 3600.0, 0, " s")
+        seg.setToolTip("Janelas correlacionadas separadamente e empilhadas")
+        form.addRow("Janela de correlacao:", seg)
+        whiten = QCheckBox("Branqueamento espectral")
+        whiten.setChecked(bool(cfg['whiten']))
+        form.addRow("", whiten)
+        k = QSpinBox()
+        k.setRange(2, 50)
+        k.setValue(int(cfg['k']))
+        k.setToolTip("N vizinhos mais proximos + o mais proximo em cada um de N\n"
+                     "setores de direcao (360/N graus) -- assim os pares cruzam\n"
+                     "para as linhas vizinhas")
+        form.addRow("Vizinhos por receptor:", k)
+        dmax = spin(cfg['dmax'] or 0.0, 0.0, 1e6, 0, " m",
+                    "automatica (alcanca a linha vizinha)")
+        form.addRow("Distancia maxima do par:", dmax)
+        sdepth = spin(cfg['dir_src_depth'], 0.0, 12000.0, 1, " m")
+        sdepth.setToolTip("Usada so na estimativa da posicao (pelos atrasos)")
+        form.addRow("Profundidade suposta da fonte:", sdepth)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.button(QDialogButtonBox.Ok).setText("Calcular")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        dlg.resize(560, dlg.sizeHint().height())
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        if not self._noiseCOk(self, title, c.value()):
+            return
+        path = file_edit.text().strip()
+        cfg.update(last_file=path, dir_fmin=fmin.value() or None,
+                   dir_fmax=fmax.value() or None, dir_c=c.value() or None,
+                   seg_len=seg.value(), whiten=whiten.isChecked(), k=k.value(),
+                   dmax=dmax.value() or None, dir_src_depth=sdepth.value())
+        self._saveParams()
+        try:
+            data = self._loadNoiseData(path)
+        except Exception as e:
+            QMessageBox.warning(self, title, "Nao foi possivel ler %s:\n%s"
+                                % (path, e))
+            return
+        meta = data['meta']
+        lo = cfg['dir_fmin'] or meta.get('fmin', 5.0)
+        hi = cfg['dir_fmax'] or meta.get('fmax', 80.0)
+        vel = cfg['dir_c'] or meta.get('c', 1500.0)
+
+        progress = QProgressDialog("Correlacionando os pares de OBNs...",
+                                   "Cancelar", 0, 100, self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+
+        def on_progress(i, n):
+            progress.setValue(int(100 * i / max(n, 1)))
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            res = noise.direction(data['traces'], data['x'], data['y'], data['z'],
+                                  data['fs'], vel, lo, hi, cfg['seg_len'],
+                                  cfg['whiten'], cfg['k'], cfg['dmax'],
+                                  cfg['dir_src_depth'], progress=on_progress)
+        except Exception as e:
+            res = e
+        finally:
+            progress.close()
+            QApplication.restoreOverrideCursor()
+        if res is None:
+            return
+        if isinstance(res, Exception):
+            QMessageBox.warning(self, title, "Falha no calculo:\n%s" % res)
+            return
+        self._showNoiseDirection(data, res, path)
+        self.refreshCanvas()
+
+        lines = ["Arquivo: %s" % self._noiseFilesLabel(path),
+                 "%d receptores, %d pares (ate %.0f m), %d janela(s) de %.0f s, "
+                 "banda %.1f-%.1f Hz, c = %.0f m/s"
+                 % (len(data['ids']), len(res['pairs']), res['dmax'],
+                    res['n_seg'], cfg['seg_len'], lo, hi, vel),
+                 "",
+                 "AZIMUTE DO RUIDO (do centro da malha): %.1f graus  "
+                 "(coerencia %.2f)" % (res['azimuth'], res['azimuth_conf'])]
+        if res['location'] is not None:
+            lines.append("Posicao estimada (atrasos da correlacao): "
+                         "X %.1f  Y %.1f  (residuo %.1f ms)"
+                         % (res['location'] + (res['misfit'] * 1000,)))
+        else:
+            lines.append("Posicao: nao estimada (fonte longe da malha ou ajuste "
+                         "ruim, residuo %.1f ms) -- vale so o azimute."
+                         % (res['misfit'] * 1000))
+        src = meta.get('source')
+        if src:
+            true_az = noise.azimuthFrom(res['centroid'], src)
+            err = (res['azimuth'] - true_az + 180) % 360 - 180
+            lines += ["", "Fonte modelada: X %.1f  Y %.1f  prof. %.1f m (%s)"
+                      % (src[0], src[1], src[2],
+                         noise.NOISE_TYPES.get(meta.get('kind'), meta.get('kind'))),
+                      "Azimute verdadeiro: %.1f graus -- erro %+.1f graus"
+                      % (true_az, err)]
+            if res['location'] is not None:
+                lines.append("Erro de posicao: %.1f m" % math.hypot(
+                    res['location'][0] - src[0], res['location'][1] - src[1]))
+        QMessageBox.information(self, title, "\n".join(lines))
+
+    @staticmethod
+    def _noiseCOk(parent, title, value):
+        """ Sound speed of a noise dialog: 0 (= from the file) or within
+        NOISE_C_RANGE; anything else (e.g. 2 m/s) makes the travel times
+        meaningless -> warning, False. """
+        lo, hi = NOISE_C_RANGE
+        if value == 0 or lo <= value <= hi:
+            return True
+        QMessageBox.warning(parent, title,
+            "Velocidade %.0f m/s fora da faixa aceita (%.0f-%.0f m/s).\n"
+            "Com ela os tempos de percurso nao fazem sentido (mapa/setas "
+            "aleatorios). Use ~1500 m/s (agua), a velocidade da onda "
+            "(ex.: Scholte) ou zere o campo (\"do arquivo\")."
+            % (value, lo, hi))
+        return False
+
+    def computeNoiseBeamforming(self):
+        """ Computation > Beamforming do ruido: focused (near-field)
+        Bartlett power over a grid around the receivers, for a source at the
+        given depth (noise.beamSpectra + noise.beamform) -> raster
+        NOISE/BeamForming/beamforming_<date>.gpkg + the highest peaks. Before computing,
+        warns about spatial aliasing (receiver spacing vs lambda/2) and the
+        estimated time. """
+        title = 'Beamforming do ruido'
+        cfg = self.noiseSettings
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Beamforming do ruido -- mapa de potencia")
+        form = QFormLayout(dlg)
+        file_edit = QLineEdit(cfg.get('last_file') or '')
+        browse = QPushButton("...")
+        row = QHBoxLayout()
+        row.addWidget(file_edit, 1)
+        row.addWidget(browse)
+        browse.clicked.connect(lambda: self._pickNoiseFiles(dlg, file_edit))
+        self._noiseFileChooser(form, file_edit)
+        form.addRow("Arquivo(s) escolhido(s):", row)
+
+        def spin(val, lo, hi, dec, suffix, special=None):
+            sb = QDoubleSpinBox()
+            sb.setRange(lo, hi)
+            sb.setDecimals(dec)
+            sb.setSuffix(suffix)
+            if special:
+                sb.setSpecialValueText(special)
+            sb.setValue(val)
+            return sb
+        fmin = spin(cfg['dir_fmin'] or 0.0, 0.0, 1000.0, 3, " Hz", "do arquivo")
+        fmax = spin(cfg['dir_fmax'] or 0.0, 0.0, 2000.0, 3, " Hz", "do arquivo")
+        band = QHBoxLayout()
+        band.addWidget(fmin)
+        band.addWidget(QLabel("a"))
+        band.addWidget(fmax)
+        form.addRow("Banda:", band)
+        c = spin(cfg['dir_c'] or 0.0, 0.0, NOISE_C_RANGE[1], 0, " m/s", "do arquivo")
+        form.addRow("Velocidade do som:", c)
+        seg = spin(cfg['seg_len'], 1.0, 3600.0, 0, " s")
+        seg.setToolTip("Janelas analisadas separadamente e somadas (resolucao "
+                       "em frequencia = 1/janela)")
+        form.addRow("Janela:", seg)
+        mode = QComboBox()
+        mode.addItem("Picos mais fortes da banda (tons: broca, navio)", 'strong')
+        mode.addItem("Espalhadas uniformemente na banda (banda larga)", 'uniform')
+        mode.setCurrentIndex(max(0, mode.findData(cfg['beam_mode'])))
+        form.addRow("Frequencias:", mode)
+        nfreq = QSpinBox()
+        nfreq.setRange(1, 256)
+        nfreq.setValue(int(cfg['beam_nfreq']))
+        nfreq.setToolTip("O tempo de calculo cresce na proporcao")
+        form.addRow("Numero de frequencias:", nfreq)
+        phase = QCheckBox("So a fase (cada receptor pesa igual)")
+        phase.setChecked(bool(cfg['beam_phase']))
+        form.addRow("", phase)
+        sdepth = spin(cfg['dir_src_depth'], 0.0, 12000.0, 1, " m")
+        form.addRow("Profundidade suposta da fonte:", sdepth)
+        margin = spin(cfg['beam_margin'] or 0.0, 0.0, 1e6, 0, " m",
+                      "automatica (25% da malha)")
+        form.addRow("Margem alem dos receptores:", margin)
+        cell = spin(cfg['beam_cell'] or 0.0, 0.0, 1e5, 1, " m",
+                    "automatica (~150 celulas no lado maior)")
+        form.addRow("Celula da grade:", cell)
+        note = QLabel(
+            "<i>Aliasing: receptores mais distantes que &lambda;/2 = c/(2f) "
+            "geram maximos falsos. Antes de calcular o programa mostra as "
+            "frequencias de aliasing da malha e o tempo estimado.</i>")
+        note.setWordWrap(True)
+        form.addRow(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.button(QDialogButtonBox.Ok).setText("Continuar")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        dlg.resize(600, dlg.sizeHint().height())
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        if not self._noiseCOk(self, title, c.value()):
+            return
+        path = file_edit.text().strip()
+        cfg.update(last_file=path, dir_fmin=fmin.value() or None,
+                   dir_fmax=fmax.value() or None, dir_c=c.value() or None,
+                   seg_len=seg.value(), beam_mode=mode.currentData(),
+                   beam_nfreq=nfreq.value(), beam_phase=phase.isChecked(),
+                   dir_src_depth=sdepth.value(),
+                   beam_margin=margin.value() or None,
+                   beam_cell=cell.value() or None)
+        self._saveParams()
+        try:
+            data = self._loadNoiseData(path)
+        except Exception as e:
+            QMessageBox.warning(self, title, "Nao foi possivel ler %s:\n%s"
+                                % (path, e))
+            return
+        lo, hi, vel = self._noiseCorrParams(data)
+        x, y, z = data['x'], data['y'], data['z']
+        n, nt = data['traces'].shape
+        fs = data['fs']
+        if hi <= lo or hi >= fs / 2:
+            QMessageBox.warning(self, title, "Banda invalida: %.1f-%.1f Hz "
+                                "(amostragem %.0f Hz)." % (lo, hi, fs))
+            return
+
+        # grid
+        span = max(float(x.max() - x.min()), float(y.max() - y.min()), 1.0)
+        pad = cfg['beam_margin'] if cfg['beam_margin'] is not None else 0.25 * span
+        x0, x1 = float(x.min()) - pad, float(x.max()) + pad
+        y0, y1 = float(y.min()) - pad, float(y.max()) + pad
+        step = cfg['beam_cell'] or max(x1 - x0, y1 - y0) / 150.0
+        xs = np.arange(x0, x1 + step / 2, step)
+        ys = np.arange(y0, y1 + step / 2, step)
+        G = len(xs) * len(ys)
+        if G > NOISE_BEAM_MAX_CELLS:
+            QMessageBox.warning(self, title,
+                "Grade grande demais: %d x %d = %d celulas (maximo %d).\n"
+                "Aumente a celula ou reduza a margem."
+                % (len(xs), len(ys), G, NOISE_BEAM_MAX_CELLS))
+            return
+
+        # aliasing + time: tell before computing
+        d1, fa1, d2, fa2 = noise.aliasFrequencies(x, y, vel)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            rate = noise.beamRate()
+        finally:
+            QApplication.restoreOverrideCursor()
+        n_seg = max(nt // max(int(cfg['seg_len'] * fs), 16), 1)
+        F = cfg['beam_nfreq']
+        secs = G * n * F / rate * (0.5 + n_seg / 12.0)
+        lam = vel / hi
+        alias = ["ALIASING ESPACIAL (precisa espacamento < lambda/2 = c/(2f)):",
+                 "  na linha / entre vizinhos: %.0f m -> sem aliasing ate %.1f Hz"
+                 % (d1, fa1)]
+        if d2 is not None:
+            alias.append("  entre linhas: %.0f m -> sem aliasing ate %.1f Hz"
+                         % (d2, fa2))
+        worst = fa2 if fa2 is not None else fa1
+        if hi > worst:
+            alias += ["  Banda %.1f-%.1f Hz (lambda minimo %.0f m): ACIMA do limite "
+                      "-- espere maximos falsos" % (lo, hi, lam),
+                      "  (faixas/lobulos repetidos, em geral paralelos as linhas).",
+                      "  Fonte dentro da malha e varias frequencias atenuam os "
+                      "falsos; confira com as setas da Direcao do ruido."]
+        else:
+            alias.append("  Banda %.1f-%.1f Hz: dentro do limite." % (lo, hi))
+
+        def fmt_time(t):
+            return ("%.0f s" % t) if t < 120 else ("%.1f min" % (t / 60.0))
+        msg = "\n".join(alias + [
+            "",
+            "TEMPO DE CALCULO ESTIMADO: %s" % fmt_time(secs),
+            "  %d receptores x %d frequencias x grade %d x %d (celula %.0f m)"
+            % (n, F, len(xs), len(ys), step),
+            "  (proporcional a receptores x frequencias x celulas; para reduzir:"
+            " celula maior, menos frequencias ou margem menor)",
+            "",
+            "Calcular?"])
+        if QMessageBox.question(self, title, msg, QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.Yes) != QMessageBox.Yes:
+            return
+
+        base = self._noiseDir()
+        if base is None:
+            return
+        out_dir = os.path.join(base, BEAM_DIR)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, title, "Nao foi possivel criar %s:\n%s"
+                                % (out_dir, e))
+            return
+        progress = QProgressDialog("Espectros dos receptores...", "Cancelar",
+                                   0, 1000, self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+
+        def prog(a, b):
+            def f(i, n_):
+                progress.setValue(int(a + (b - a) * i / max(n_, 1)))
+                QApplication.processEvents()
+                return not progress.wasCanceled()
+            return f
+
+        import time as _time
+        t0 = _time.time()
+        raster = None
+        res = None
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        tmp = tempfile.mkdtemp(prefix='prm_beam_')
+        key = 'noise_beam'
+        prev = None
+        try:
+            sp = noise.beamSpectra(data['traces'], fs, lo, hi, cfg['seg_len'],
+                                   F, cfg['beam_mode'], cfg['beam_phase'],
+                                   progress=prog(0, 100))
+            if sp is None:
+                return
+            freqs, U = sp
+            progress.setLabelText("Beamforming: %d frequencias, %d celulas..."
+                                  % (len(freqs), G))
+            P = noise.beamform(x, y, z, freqs, U, xs, ys, vel,
+                               cfg['dir_src_depth'], progress=prog(100, 990))
+            if P is None:
+                return
+            peaks = noise.beamPeaks(P, xs, ys, 3)
+            pmax = max(float(P.max()), 1e-12)
+            Pdb = np.maximum(10.0 * np.log10(np.maximum(P, 1e-12) / pmax),
+                             NOISE_BEAM_DB_FLOOR)
+            progress.setLabelText("Gravando raster...")
+            QApplication.processEvents()
+            stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+            raster_path = os.path.join(out_dir, 'beamforming_%s.gpkg' % stamp)
+            if key in self.layers:
+                prev = (self.styles.get(key), self.layerOrder.index(key),
+                        self._isVisible(key))
+                self._unloadLayer(key)
+            bin_path = os.path.join(tmp, 'beam.bin')
+            seafloor.writeEnviGrid(bin_path, Pdb.tolist(), xs.tolist(), ys.tolist(),
+                                   float(step),
+                                   crs_wkt=QgsCoordinateReferenceSystem(
+                                       self.projectCRS).toWkt())
+            tmp_layer = QgsRasterLayer(bin_path, 'tmp', 'gdal')
+            if tmp_layer.isValid() and seafloor.writeRasterLayerAsGpkg(
+                    tmp_layer, raster_path, 'beamforming'):
+                raster = QgsRasterLayer(raster_path, 'raster', 'gdal')
+                if not raster.isValid():
+                    raster = None
+            del tmp_layer
+            res = (freqs, P, peaks, raster_path)
+        except Exception as e:
+            QMessageBox.warning(self, title, "Falha no calculo:\n%s" % e)
+            return
+        finally:
+            progress.close()
+            QApplication.restoreOverrideCursor()
+            shutil.rmtree(tmp, ignore_errors=True)
+        freqs, P, peaks, raster_path = res
+        if raster is None:
+            QMessageBox.warning(self, title,
+                "Nao foi possivel gravar o raster:\n%s" % raster_path)
+            return
+        self._addGeneratedLayer(key, 'Beamforming do ruido (dB do pico)', raster,
+                                raster_path, 'raster', prev, top=False,
+                                beam=True, zrange=(NOISE_BEAM_DB_FLOOR, 0.0),
+                                cell=step)
+        layer = self._memLayer('Point', [('ordem', QVariant.Int),
+                                         ('potencia', QVariant.Double),
+                                         ('relativa', QVariant.Double)])
+        feats = []
+        for r, (px, py, v) in enumerate(peaks, 1):
+            f = QgsFeature(layer.fields())
+            f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(px, py)))
+            f.setAttributes([r, round(v, 4), round(v / pmax, 3)])
+            feats.append(f)
+        layer.dataProvider().addFeatures(feats)
+        layer.updateExtents()
+        self._addGeneratedLayer('noise_beam_peaks',
+                                'Fonte de ruido (beamforming, picos)', layer,
+                                raster_path, 'point',
+                                style=dict(color=QColor('#ff6f00'), size=4.5,
+                                           shape='star'))
+        src = data['meta'].get('source')
+        if src:
+            self._showNoiseSource(src, path, data['meta'].get('kind', ''))
+        self.refreshCanvas()
+
+        lines = ["Arquivo: %s" % self._noiseFilesLabel(path),
+                 "%d receptores, %d janela(s) de %.0f s, c = %.0f m/s, fonte a "
+                 "%.0f m de profundidade" % (n, U.shape[2], cfg['seg_len'], vel,
+                                             cfg['dir_src_depth']),
+                 "Frequencias (%d): %s%s" % (
+                     len(freqs), ", ".join("%.2f" % f_ for f_ in freqs[:12]),
+                     " ..." if len(freqs) > 12 else ""),
+                 "Grade %d x %d, celula %.0f m -- %s"
+                 % (len(xs), len(ys), step, fmt_time(_time.time() - t0)),
+                 "", "PICOS (potencia 0..1; 1 = todos os receptores em fase):"]
+        for r, (px, py, v) in enumerate(peaks, 1):
+            lines.append("  %d) X %.1f  Y %.1f   P = %.3f  (%.1f dB)"
+                         % (r, px, py, v, 10 * math.log10(
+                             max(v, 1e-12) / max(peaks[0][2], 1e-12))))
+        if len(peaks) > 1 and peaks[1][2] > 0:
+            ratio = peaks[0][2] / peaks[1][2]
+            lines.append("  pico 1 / pico 2 = %.1f %s" % (
+                ratio, "(pico bem definido)" if ratio >= 2 else
+                "(AMBIGUO: aliasing ou mais de uma fonte -- confira)"))
+        if hi > worst:
+            lines += ["", "Atencao: banda acima do limite de aliasing (%.1f Hz)."
+                      % worst]
+        if src:
+            lines += ["", "Fonte modelada: X %.1f  Y %.1f -- erro do pico 1: %.1f m"
+                      % (src[0], src[1], math.hypot(peaks[0][0] - src[0],
+                                                    peaks[0][1] - src[1]))]
+        lines.append("Raster: %s (potencia em dB relativa ao pico 1, %.0f a 0 dB)"
+                     % (raster_path, NOISE_BEAM_DB_FLOOR))
+        QMessageBox.information(self, title, "\n".join(lines))
+
+    def _showNoiseDirection(self, data, res, path):
+        """Layers: one arrow per OBN, the overall azimuth from the array
+        centre, the estimated source (and the modelled one, if any)."""
+        x, y = data['x'], data['y']
+        span = max(float(x.max() - x.min()), float(y.max() - y.min()), 1.0)
+        step = noise.medianSpacing(x, y)
+        arrows = self._memLayer('LineString', [
+            ('id', QVariant.String), ('azimute', QVariant.Double),
+            ('coerencia', QVariant.Double)])
+        feats = []
+        for i, (v, q) in enumerate(zip(res['node_vec'], res['node_conf'])):
+            nv = math.hypot(v[0], v[1])
+            if nv == 0:
+                continue
+            L = step * (0.3 + 0.7 * float(q))
+            p0 = QgsPointXY(float(x[i]), float(y[i]))
+            p1 = QgsPointXY(p0.x() + L * v[0] / nv, p0.y() + L * v[1] / nv)
+            f = QgsFeature(arrows.fields())
+            f.setGeometry(QgsGeometry.fromPolylineXY([p0, p1]))
+            f.setAttributes([str(data['ids'][i]),
+                             round(math.degrees(math.atan2(v[0], v[1])) % 360, 1),
+                             round(float(q), 3)])
+            feats.append(f)
+        arrows.dataProvider().addFeatures(feats)
+        arrows.updateExtents()
+        self._addGeneratedLayer('noise_arrows', 'Direcao do ruido (por OBN)',
+                                arrows, path, 'line', arrows=True,
+                                style=dict(color=QColor('#c2185b'), width=0.5))
+
+        cx, cy = res['centroid']
+        az = math.radians(res['azimuth'])
+        L = span * 0.75
+        line = self._memLayer('LineString', [('azimute', QVariant.Double),
+                                             ('coerencia', QVariant.Double)])
+        f = QgsFeature(line.fields())
+        f.setGeometry(QgsGeometry.fromPolylineXY([
+            QgsPointXY(cx, cy),
+            QgsPointXY(cx + L * math.sin(az), cy + L * math.cos(az))]))
+        f.setAttributes([round(res['azimuth'], 1), round(res['azimuth_conf'], 3)])
+        line.dataProvider().addFeatures([f])
+        line.updateExtents()
+        self._addGeneratedLayer('noise_azimuth', 'Azimute do ruido (malha)',
+                                line, path, 'line', arrows=True,
+                                style=dict(color=QColor('#6a1b9a'), width=1.2))
+
+        if res['location'] is not None:
+            self._showNoiseSource(res['location'], path, 'estimada',
+                                  key='noise_estimate',
+                                  title='Fonte de ruido (estimada)',
+                                  color='#00a0d0')
+        elif 'noise_estimate' in self.layers:
+            self._unloadLayer('noise_estimate')
+        src = data['meta'].get('source')
+        if src:
+            self._showNoiseSource(src, path, data['meta'].get('kind', ''))
+
+    # ------------------------------------------------------------------
+    # Modelagem de Ruido > Plotar ruido / QC da assimetria (toolbar)
+    # ------------------------------------------------------------------
+    def _seaviewExecutable(self, ask=False):
+        """ seaview.sh (OpenSeaSeis): the saved one (Preferences > Caminho
+        do seaview.sh...), else found on PATH, else asked once and saved
+        -- same as nodesqc. ask=True always opens the file dialog. """
+        cur = self.noiseSettings.get('seaview') or ''
+        if not ask:
+            if cur and os.path.isfile(cur):
+                return cur
+            for name in ('seaview.sh', 'seaview'):
+                found = shutil.which(name)
+                if found:
+                    return found
+        start = cur if cur and os.path.exists(cur) else os.path.expanduser('~')
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Onde esta o seaview.sh (OpenSeaSeis)?', start,
+            'seaview (seaview.sh seaview);;Todos os arquivos (*)',
+            options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return None
+        self.noiseSettings['seaview'] = path
+        self._saveParams()
+        return path
+
+    def _openSeaView(self, path):
+        """Open a .cseis in SeaView as a separate process (app stays free)."""
+        exe = self._seaviewExecutable()
+        if not exe:
+            QMessageBox.information(self, 'SeaView',
+                "Arquivo gravado (SeaView nao encontrado):\n%s" % path)
+            return False
+        if os.access(exe, os.X_OK):
+            program, args = exe, [path]
+        else:
+            program, args = '/bin/bash', [exe, path]
+        ok = QProcess.startDetached(program, args, os.path.dirname(path))
+        if isinstance(ok, tuple):
+            ok = ok[0]
+        if ok:
+            self.statusbar.showMessage("SeaView: %s" % path, 10000)
+            return True
+        QMessageBox.warning(self, 'SeaView',
+            "Nao foi possivel iniciar o SeaView:\n%s %s\n\nConfira o caminho em "
+            "Preferences > Caminho do seaview.sh...\n\nO arquivo foi gravado em:\n%s"
+            % (program, " ".join(args), path))
+        return False
+
+    def plotNoise(self):
+        """ Toolbar/Modelagem de Ruido > Plotar ruido: from the noise file(s)
+          - the traces of one receiver line (or all) -> .cseis -> SeaView;
+          - the correlation of a master OBN with every OBN of its line
+            (virtual-source gather, lag -T..T) -> .cseis -> SeaView: the
+            causal/acausal asymmetry seen along the line;
+          - QC window (matplotlib): autocorrelation of the master
+            (symmetric) x its cross-correlations with the neighbours
+            (asymmetric) and the asymmetry vs azimuth with the fitted
+            direction. """
+        title = 'Plotar ruido'
+        cfg = self.noiseSettings
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Plotar ruido / QC da assimetria da correlacao")
+        form = QFormLayout(dlg)
+        file_edit = QLineEdit(cfg.get('last_file') or '')
+        browse = QPushButton("...")
+        row = QHBoxLayout()
+        row.addWidget(file_edit, 1)
+        row.addWidget(browse)
+        self._noiseFileChooser(form, file_edit)
+        form.addRow("Arquivo(s) escolhido(s):", row)
+
+        kinds = [('traces', "Ruido por linha de receptor (SeaView)"),
+                 ('gather', "Correlacao do OBN mestre com a linha -- assimetria "
+                            "(SeaView)"),
+                 ('qc', "QC: autocorrelacao x correlacao com os vizinhos "
+                        "(grafico)")]
+        kind_box = QComboBox()
+        for k, label in kinds:
+            kind_box.addItem(label, k)
+        kind_box.setCurrentIndex(max(0, kind_box.findData(cfg.get('plot_kind'))))
+        form.addRow("Plot:", kind_box)
+        line_box = QComboBox()
+        form.addRow("Linha:", line_box)
+        obn_box = QComboBox()
+        form.addRow("OBN mestre:", obn_box)
+        info = QLabel("")
+        info.setWordWrap(True)
+        form.addRow("", info)
+
+        def spin(val, lo, hi, dec, suffix, special=None):
+            sb = QDoubleSpinBox()
+            sb.setRange(lo, hi)
+            sb.setDecimals(dec)
+            sb.setSuffix(suffix)
+            if special:
+                sb.setSpecialValueText(special)
+            sb.setValue(val)
+            return sb
+        fmin = spin(cfg['dir_fmin'] or 0.0, 0.0, 1000.0, 3, " Hz", "do arquivo")
+        fmax = spin(cfg['dir_fmax'] or 0.0, 0.0, 2000.0, 3, " Hz", "do arquivo")
+        band = QHBoxLayout()
+        band.addWidget(fmin)
+        band.addWidget(QLabel("a"))
+        band.addWidget(fmax)
+        form.addRow("Banda:", band)
+        c = spin(cfg['dir_c'] or 0.0, 0.0, NOISE_C_RANGE[1], 0, " m/s", "do arquivo")
+        form.addRow("Velocidade do som:", c)
+        seg = spin(cfg['seg_len'], 1.0, 3600.0, 0, " s")
+        form.addRow("Janela de correlacao:", seg)
+        whiten = QCheckBox("Branqueamento espectral")
+        whiten.setChecked(bool(cfg['whiten']))
+        form.addRow("", whiten)
+        maxlag = spin(cfg.get('plot_maxlag') or 0.0, 0.0, 600.0, 2, " s",
+                      "automatico (distancia/c + 0.5 s)")
+        form.addRow("Atraso maximo:", maxlag)
+        k = QSpinBox()
+        k.setRange(2, 50)
+        k.setValue(int(cfg['k']))
+        form.addRow("Vizinhos (QC):", k)
+        corr_widgets = (fmin, fmax, c, seg, whiten, maxlag)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Close, dlg)
+        buttons.button(QDialogButtonBox.Ok).setText("Plotar")
+        buttons.accepted.connect(lambda: do_plot())
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+
+        state = dict(path=None, data=None, lines=None, obns=None, rec='OBN')
+
+        def set_rec_name(rec):
+            """Labels say PRM or OBN, as the receivers of the file."""
+            state['rec'] = rec
+            lbl = form.labelForField(obn_box)
+            if lbl is not None:
+                lbl.setText("%s mestre:" % rec)
+            for n_, (key_, txt_) in enumerate(kinds):
+                kind_box.setItemText(n_, txt_.replace('OBN', rec))
+
+        def load():
+            path = file_edit.text().strip()
+            if path == state['path']:
+                return state['data'] is not None
+            state.update(path=path, data=None)
+            line_box.blockSignals(True)
+            line_box.clear()
+            line_box.blockSignals(False)
+            obn_box.clear()
+            if not self._noisePaths(path) or not all(
+                    os.path.isfile(p) for p in self._noisePaths(path)):
+                info.setText("Escolha o arquivo de ruido (.cseis da Modelagem de "
+                             "Ruido > Gerar ruido, .cseis gravados ou .npz antigo).")
+                return False
+            try:
+                data = self._loadNoiseData(path)
+            except Exception as e:
+                info.setText("Nao foi possivel ler o arquivo: %s" % e)
+                return False
+            lines, obns = noise.lineObn(data['ids'])
+            state.update(data=data, lines=lines, obns=obns)
+            set_rec_name('PRM' if data['meta'].get('receivers') == 'prm_receivers'
+                         else 'OBN')
+            line_box.blockSignals(True)
+            line_box.addItem("Todas (um arquivo, ordenado por linha)", None)
+            for ln in sorted(set(lines.tolist())):
+                line_box.addItem("Linha %d (%d %ss)" % (ln, int((lines == ln).sum()),
+                                                        state['rec']), ln)
+            want = cfg.get('plot_line')
+            i = line_box.findData(want) if want is not None else -1
+            line_box.setCurrentIndex(i if i >= 0 else min(1, line_box.count() - 1))
+            line_box.blockSignals(False)
+            fill_obns()
+            meta = data['meta']
+            n, nt = data['traces'].shape
+            txt = "%d receptores, %.0f s a %.0f Hz" % (n, nt / data['fs'], data['fs'])
+            if meta.get('fmin') is not None and meta.get('fmax') is not None:
+                txt += "; banda do arquivo %.3g-%.3g Hz (Nyquist %.3g Hz)" % (
+                    meta['fmin'], meta['fmax'], data['fs'] / 2.0)
+            if meta.get('source'):
+                txt += "; fonte modelada %s em X %.0f Y %.0f" % (
+                    meta.get('kind', ''), meta['source'][0], meta['source'][1])
+            info.setText(txt)
+            return True
+
+        def fill_obns():
+            obn_box.clear()
+            ln = line_box.currentData()
+            if state['data'] is None or ln is None:
+                show_line()                  # 'Todas': no line on the map
+                return
+            sel = np.flatnonzero(state['lines'] == ln)
+            sel = sel[np.argsort(state['obns'][sel])]
+            for i in sel:
+                obn_box.addItem("%s %d  (%s)" % (state['rec'], state['obns'][i],
+                                                 state['data']['ids'][i]), int(i))
+            want = cfg.get('plot_master')
+            j = obn_box.findData(want) if want is not None else -1
+            obn_box.setCurrentIndex(j if j >= 0 else len(sel) // 2)
+            show_line()
+
+        def show_line(*_):
+            if state['data'] is None:
+                return
+            master = (obn_box.currentData()
+                      if kind_box.currentData() != 'traces' else None)
+            self._showNoiseLine(state['data'], line_box.currentData(),
+                                state['path'], state['rec'], master=master)
+
+        def update_enabled():
+            kind = kind_box.currentData()
+            obn_box.setEnabled(kind != 'traces')
+            for w in corr_widgets:
+                # the band also filters the traces plot
+                w.setEnabled(kind != 'traces' or w in (fmin, fmax))
+            k.setEnabled(kind == 'qc')
+
+        def pick():
+            if self._pickNoiseFiles(dlg, file_edit):
+                load()
+        browse.clicked.connect(pick)
+        file_edit.editingFinished.connect(load)
+        line_box.currentIndexChanged.connect(lambda _: fill_obns())
+        kind_box.currentIndexChanged.connect(lambda _: update_enabled())
+        kind_box.currentIndexChanged.connect(show_line)
+        obn_box.activated.connect(show_line)
+
+        def do_plot():
+            if not load():
+                QMessageBox.warning(dlg, title, info.text() or "Arquivo invalido.")
+                return
+            kind = kind_box.currentData()
+            ln = line_box.currentData()
+            master = obn_box.currentData()
+            if kind != 'traces' and master is None:
+                QMessageBox.warning(dlg, title, "Escolha uma linha e o %s mestre."
+                                    % state['rec'])
+                return
+            if not self._noiseCOk(dlg, title, c.value()):
+                return
+            meta_ = state['data']['meta']
+            nyq = state['data']['fs'] / 2.0
+            lo_ = fmin.value() or meta_.get('fmin', 5.0)
+            hi_ = fmax.value() or meta_.get('fmax', 80.0)
+            if not 0 < lo_ < hi_ < nyq:
+                QMessageBox.warning(dlg, title,
+                    "Banda %.3f-%.3f Hz invalida para este arquivo: precisa "
+                    "0 < fmin < fmax < %.2f Hz (metade da amostragem de "
+                    "%.1f Hz). Zere os campos para usar a banda do arquivo."
+                    % (lo_, hi_, nyq, state['data']['fs']))
+                return
+            cfg.update(last_file=state['path'], plot_kind=kind, plot_line=ln,
+                       plot_master=master, dir_fmin=fmin.value() or None,
+                       dir_fmax=fmax.value() or None, dir_c=c.value() or None,
+                       seg_len=seg.value(), whiten=whiten.isChecked(),
+                       plot_maxlag=maxlag.value() or None, k=k.value())
+            self._saveParams()
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                if kind == 'traces':
+                    out = self._noiseTracesCseis(state['data'], state['path'], ln)
+                elif kind == 'gather':
+                    out = self._noiseGatherCseis(state['data'], state['path'], master)
+                else:
+                    out = None
+                    self._noiseAsymmetryQC(state['data'], state['path'], master)
+            except Exception as e:
+                QApplication.restoreOverrideCursor()
+                QMessageBox.warning(dlg, title, "Falha:\n%s" % e)
+                return
+            QApplication.restoreOverrideCursor()
+            if out:
+                self._openSeaView(out)
+
+        update_enabled()
+        load()
+        dlg.resize(620, dlg.sizeHint().height())
+        # non-modal: the QC windows and the map stay usable meanwhile
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        old = getattr(self, '_plotNoiseDlg', None)
+        if old is not None:
+            try:
+                old.close()
+            except RuntimeError:
+                pass
+        self._plotNoiseDlg = dlg
+        dlg.show()
+        return dlg
+
+    def computeVSG(self):
+        """ Toolbar VSG / Modelagem de Ruido > VSGs por interferometria:
+        every chosen receiver is a virtual source; its correlation with the
+        receivers of its line (or within a radius) is its common receiver
+        gather. Segment spectra computed once (noise.bandSpectra), then one
+        noise.crossCorrelations per virtual source. One .cseis per line of
+        virtual sources in <Work Directory>/NOISE/VSG/<noise file>/ (traces
+        ordered by virtual source, then receiver line/number). """
+        title = 'VSGs por interferometria'
+        cfg = self.noiseSettings
+        dlg = QDialog(self)
+        dlg.setWindowTitle("VSGs por interferometria (correlacao cruzada)")
+        form = QFormLayout(dlg)
+        file_edit = QLineEdit(cfg.get('last_file') or '')
+        browse = QPushButton("...")
+        row = QHBoxLayout()
+        row.addWidget(file_edit, 1)
+        row.addWidget(browse)
+        self._noiseFileChooser(form, file_edit)
+        form.addRow("Arquivo(s) escolhido(s):", row)
+        info = QLabel("")
+        info.setWordWrap(True)
+        form.addRow("", info)
+
+        def spin(val, lo, hi, dec, suffix, special=None):
+            sb = QDoubleSpinBox()
+            sb.setRange(lo, hi)
+            sb.setDecimals(dec)
+            sb.setSuffix(suffix)
+            if special:
+                sb.setSpecialValueText(special)
+            sb.setValue(val)
+            return sb
+
+        src_box = QComboBox()
+        src_box.addItem("Receptores de uma linha", 'line')
+        src_box.addItem("Receptores de todas as linhas", 'all')
+        src_box.setCurrentIndex(max(0, src_box.findData(cfg['vsg_masters'])))
+        form.addRow("Fontes virtuais:", src_box)
+        line_box = QComboBox()
+        form.addRow("Linha:", line_box)
+        step = QSpinBox()
+        step.setRange(1, 1000)
+        step.setValue(int(cfg['vsg_step']))
+        step.setToolTip("1 = todos os receptores viram fonte virtual; N = um "
+                        "a cada N (ao longo da linha)")
+        form.addRow("Fonte virtual a cada:", step)
+        rcv_box = QComboBox()
+        rcv_box.addItem("Receptores da mesma linha", 'line')
+        rcv_box.addItem("Todos os receptores dentro do raio", 'radius')
+        rcv_box.setCurrentIndex(max(0, rcv_box.findData(cfg['vsg_rcv'])))
+        form.addRow("Receptores do VSG:", rcv_box)
+        radius = spin(cfg['vsg_radius'], 1.0, 1e6, 0, " m")
+        form.addRow("Raio:", radius)
+
+        fmin = spin(cfg['dir_fmin'] or 0.0, 0.0, 1000.0, 3, " Hz", "do arquivo")
+        fmax = spin(cfg['dir_fmax'] or 0.0, 0.0, 2000.0, 3, " Hz", "do arquivo")
+        band = QHBoxLayout()
+        band.addWidget(fmin)
+        band.addWidget(QLabel("a"))
+        band.addWidget(fmax)
+        form.addRow("Banda:", band)
+        c = spin(cfg['dir_c'] or 0.0, 0.0, NOISE_C_RANGE[1], 0, " m/s", "do arquivo")
+        c.setToolTip("Velocidade mais lenta esperada: define o atraso maximo "
+                     "automatico (distancia/c + 0.5 s)")
+        form.addRow("Velocidade:", c)
+        seg = spin(cfg['seg_len'], 1.0, 3600.0, 0, " s")
+        form.addRow("Janela de correlacao:", seg)
+        whiten = QCheckBox("Branqueamento espectral")
+        whiten.setChecked(bool(cfg['whiten']))
+        form.addRow("", whiten)
+        maxlag = spin(cfg.get('vsg_maxlag') or 0.0, 0.0, 600.0, 2, " s",
+                      "automatico (distancia/c + 0.5 s)")
+        form.addRow("Atraso maximo:", maxlag)
+        sym = QCheckBox("Simetrizar (media do lado causal e nao causal, "
+                        "atraso >= 0)")
+        sym.setChecked(bool(cfg['vsg_sym']))
+        form.addRow("", sym)
+        est = QLabel("")
+        est.setWordWrap(True)
+        form.addRow("", est)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.button(QDialogButtonBox.Ok).setText("Calcular")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+
+        state = dict(path=None, data=None, lines=None, obns=None)
+
+        def load():
+            path = file_edit.text().strip()
+            if path == state['path']:
+                return state['data'] is not None
+            state.update(path=path, data=None)
+            line_box.clear()
+            if not self._noisePaths(path) or not all(
+                    os.path.isfile(p) for p in self._noisePaths(path)):
+                info.setText("Escolha o arquivo de ruido (.cseis).")
+                return False
+            try:
+                data = self._loadNoiseData(path)
+            except Exception as e:
+                info.setText("Nao foi possivel ler o arquivo: %s" % e)
+                return False
+            lines, obns = noise.lineObn(data['ids'])
+            state.update(data=data, lines=lines, obns=obns)
+            rec = 'PRMs' if data['meta'].get('receivers') == 'prm_receivers' else 'OBNs'
+            for ln in sorted(set(lines.tolist())):
+                line_box.addItem("Linha %d (%d %s)" % (ln, int((lines == ln).sum()),
+                                                       rec), ln)
+            i = line_box.findData(cfg.get('vsg_line'))
+            line_box.setCurrentIndex(i if i >= 0 else 0)
+            meta = data['meta']
+            n, nt = data['traces'].shape
+            txt = "%d receptores, %.0f s a %.0f Hz" % (n, nt / data['fs'], data['fs'])
+            if meta.get('fmin') is not None and meta.get('fmax') is not None:
+                txt += "; banda do arquivo %.3g-%.3g Hz" % (meta['fmin'], meta['fmax'])
+            info.setText(txt)
+            update()
+            return True
+
+        def resolved():
+            meta = state['data']['meta']
+            # microseism: the slowest wave is the Scholte (cSch ~ 650 m/s in
+            # Mero at 0.4-1 Hz), so the automatic lag uses 500 m/s
+            c0 = VSG_MICRO_C if meta.get('kind') == 'microseism' else \
+                meta.get('c', 1500.0)
+            return (fmin.value() or meta.get('fmin', 5.0),
+                    fmax.value() or meta.get('fmax', 80.0),
+                    c.value() or c0)
+
+        def plan():
+            """ [(master line, [master idx], {master: receiver idx})], max
+            distance, number of traces. """
+            data, lines, obns = state['data'], state['lines'], state['obns']
+            x, y = data['x'], data['y']
+            if src_box.currentData() == 'line' and line_box.currentData() is not None:
+                mlines = [line_box.currentData()]
+            else:
+                mlines = sorted(set(lines.tolist()))
+            out, dmax, ntr = [], 0.0, 0
+            tree = None
+            if rcv_box.currentData() == 'radius':
+                from scipy.spatial import cKDTree
+                tree = cKDTree(np.column_stack([x, y]))
+            for ln in mlines:
+                sel = np.flatnonzero(lines == ln)
+                sel = sel[np.argsort(obns[sel])][::step.value()]
+                recv = {}
+                for m in sel:
+                    if tree is None:
+                        r = np.flatnonzero(lines == ln)
+                    else:
+                        r = np.array(tree.query_ball_point((x[m], y[m]),
+                                                           radius.value()), dtype=int)
+                    r = r[np.lexsort((obns[r], lines[r]))]
+                    recv[int(m)] = r
+                    if len(r):
+                        dmax = max(dmax, float(np.hypot(x[r] - x[m], y[r] - y[m]).max()))
+                    ntr += len(r)
+                out.append((ln, [int(m) for m in sel], recv))
+            return out, dmax, ntr
+
+        def lag_of(dmax):
+            if maxlag.value() > 0:
+                return maxlag.value()
+            return min(dmax / resolved()[2] + 0.5, 300.0)
+
+        def update(*_):
+            radius.setEnabled(rcv_box.currentData() == 'radius')
+            line_box.setEnabled(src_box.currentData() == 'line')
+            if state['data'] is None:
+                est.setText("")
+                return
+            groups, dmax, ntr = plan()
+            if src_box.currentData() == 'line' and groups:
+                rec = ('PRM' if state['data']['meta'].get('receivers')
+                       == 'prm_receivers' else 'OBN')
+                self._showNoiseLine(state['data'], groups[0][0], state['path'],
+                                    rec, sources=groups[0][1])
+            else:
+                self._showNoiseLine(None, None, None)
+            T = lag_of(dmax)
+            fs = state['data']['fs']
+            ns = int(round(T * fs)) * (1 if sym.isChecked() else 2) + 1
+            gb = ntr * (ns * 4 + 120) / 1e9
+            nsrc = sum(len(g[1]) for g in groups)
+            est.setText("<i>%d fontes virtuais, %d tracos, atraso maximo %.1f s "
+                        "(%d amostras) = %.2f GB em %d arquivo(s)</i>"
+                        % (nsrc, ntr, T, ns, gb, len(groups)))
+        for w in (src_box, rcv_box, line_box):
+            w.currentIndexChanged.connect(update)
+        for w in (radius, c, maxlag):
+            w.valueChanged.connect(update)
+        step.valueChanged.connect(update)
+        sym.toggled.connect(update)
+
+        def pick():
+            if self._pickNoiseFiles(dlg, file_edit):
+                load()
+        browse.clicked.connect(pick)
+        file_edit.editingFinished.connect(load)
+        load()
+        update()
+        dlg.resize(640, dlg.sizeHint().height())
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        if not load():
+            QMessageBox.warning(self, title, info.text() or "Arquivo invalido.")
+            return
+        if not self._noiseCOk(self, title, c.value()):
+            return
+        data = state['data']
+        lo, hi, vel = resolved()
+        if not 0 < lo < hi < data['fs'] / 2.0:
+            QMessageBox.warning(self, title,
+                "Banda %.3f-%.3f Hz invalida: precisa 0 < fmin < fmax < %.2f Hz "
+                "(metade da amostragem). Zere os campos para usar a banda do "
+                "arquivo." % (lo, hi, data['fs'] / 2.0))
+            return
+        cfg.update(last_file=state['path'], vsg_masters=src_box.currentData(),
+                   vsg_line=line_box.currentData(), vsg_step=step.value(),
+                   vsg_rcv=rcv_box.currentData(), vsg_radius=radius.value(),
+                   vsg_sym=sym.isChecked(), vsg_maxlag=maxlag.value() or None,
+                   dir_fmin=fmin.value() or None, dir_fmax=fmax.value() or None,
+                   dir_c=c.value() or None, seg_len=seg.value(),
+                   whiten=whiten.isChecked())
+        self._saveParams()
+        groups, dmax, ntr = plan()
+        T = lag_of(dmax)
+        fs = data['fs']
+        ns = int(round(T * fs)) * (1 if sym.isChecked() else 2) + 1
+        biggest = max(sum(len(r) for r in g[2].values()) for g in groups) * ns * 4
+        if biggest > VSG_MAX_FILE:
+            QMessageBox.warning(self, title,
+                "Um arquivo passaria de %.1f GB (%.1f GB): use uma fonte virtual "
+                "a cada N receptores, um raio menor ou um atraso maximo menor."
+                % (VSG_MAX_FILE / 1e9, biggest / 1e9))
+            return
+        total = ntr * ns * 4
+        if total > 1e9 and QMessageBox.question(self, title,
+                "Serao gravados %.1f GB de VSGs. Continuar?" % (total / 1e9),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        base = self._noiseDir()
+        if base is None:
+            return
+        out_dir = os.path.join(base, VSG_DIR, self._plotBase(state['path']))
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, title, "Nao foi possivel criar %s:\n%s"
+                                % (out_dir, e))
+            return
+
+        need = sorted(set(m for g in groups for m in g[1]) |
+                      set(int(i) for g in groups for r in g[2].values() for i in r))
+        pos = {i: k for k, i in enumerate(need)}
+        nsrc = sum(len(g[1]) for g in groups)
+        progress = QProgressDialog("Espectros dos receptores...", "Cancelar",
+                                   0, len(need) + nsrc, self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+
+        def on_spec(i, n):
+            progress.setValue(i)
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        lines, obns = state['lines'], state['obns']
+        x, y, z, ids = data['x'], data['y'], data['z'], data['ids']
+        defs = noise.CSEIS_HEADERS + vsg_plot.VSG_EXTRA_HEADERS
+        written = []
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            res = noise.bandSpectra(data['traces'][need], fs, lo, hi, seg.value(),
+                                    whiten.isChecked(), progress=on_spec)
+            if res is None:
+                return
+            spec, bins, nfft = res
+            if int(round(T * fs)) > nfft // 2 - 1:
+                T = (nfft // 2 - 1) / fs           # limited by the window
+            done = len(need)
+            for ln, masters, recv in groups:
+                progress.setLabelText("VSGs da linha %d..." % ln)
+                traces, heads = [], []
+                for m in masters:
+                    r = recv[m]
+                    if not len(r):
+                        continue
+                    lags, cc = noise.crossCorrelations(
+                        spec, bins, nfft, fs, pos[m], [pos[int(i)] for i in r],
+                        T, sym.isChecked())
+                    dist = np.hypot(x[r] - x[m], y[r] - y[m])
+                    az = np.degrees(np.arctan2(x[r] - x[m], y[r] - y[m])) % 360
+                    for k, i in enumerate(r):
+                        if rcv_box.currentData() == 'line':
+                            off = (-1 if obns[i] < obns[m] else 1) * dist[k]
+                        else:
+                            off = dist[k]
+                        heads.append(dict(
+                            ffid=obns[m], linenum=lines[i], chan=obns[i],
+                            rcv=obns[i], obn_id=noise._idNumber(ids[i]),
+                            source=obns[m], sou_line=lines[m], offset=off,
+                            vsg=self._vsgId(ids[m], lines[m], obns[m]),
+                            rec_x=x[i], rec_y=y[i], rec_wdep=z[i], rec_elev=-z[i],
+                            sou_x=x[m], sou_y=y[m], sou_z=z[m], sou_elev=-z[m],
+                            delay_time=lags[0] * 1000.0, azim=az[k]))
+                    traces.append(cc.astype(np.float32))
+                    done += 1
+                    progress.setValue(done)
+                    QApplication.processEvents()
+                    if progress.wasCanceled():
+                        return
+                if traces:
+                    out = os.path.join(out_dir, 'VSG_L%04d%s.cseis'
+                                       % (ln, '_sim' if sym.isChecked() else ''))
+                    noise.writeCseis(out, np.vstack(traces), fs, heads, defs)
+                    written.append(out)
+            with open(os.path.join(out_dir, 'vsg_params.json'), 'w') as fh:
+                json.dump(dict(noise_file=state['path'], fmin=lo, fmax=hi, c=vel,
+                               seg_len=seg.value(), whiten=whiten.isChecked(),
+                               maxlag=T, symmetric=sym.isChecked(),
+                               masters=src_box.currentData(), step=step.value(),
+                               receivers=rcv_box.currentData(),
+                               radius=radius.value(), files=written), fh, indent=1)
+        except ValueError as e:
+            QMessageBox.warning(self, title, str(e))
+            return
+        finally:
+            progress.close()
+            QApplication.restoreOverrideCursor()
+        if not written:
+            QMessageBox.warning(self, title, "Nenhum VSG calculado.")
+            return
+        msg = ("%d fonte(s) virtual(is), %d arquivo(s) em:\n%s\n\n"
+               "Banda %.3f-%.3f Hz, atraso maximo %.1f s%s.\n"
+               "Cabecalhos: ffid/source = receptor da fonte virtual, sou_line = "
+               "sua linha, chan/rcv = receptor, offset, azim, delay_time."
+               % (nsrc, len(written), out_dir, lo, hi, T,
+                  ", simetrizado" if sym.isChecked() else ""))
+        if QMessageBox.question(self, title, msg + "\n\nAbrir o primeiro no SeaView?",
+                                QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.Yes) == QMessageBox.Yes:
+            self._openSeaView(written[0])
+
+    # ------------------------------------------------------------ Plotar VSG
+    @staticmethod
+    def _vsgId(sid, line, obn):
+        """VSG header: the reference receiver id (line*10000 + receiver)."""
+        n = noise._idNumber(sid)
+        return n if n else int(line) * 10000 + int(obn)
+
+    def plotVSG(self):
+        """ Toolbar Plotar VSG: choose a folder of NOISE/VSG, show its virtual
+        sources on the map and plot the VSG of the receiver clicked (the map
+        tool stays on: each click plots another one) with its dispersion
+        image D(f, c) (vsg_plot.VSGWindow). """
+        title = 'Plotar VSG'
+        base = self._noiseDir()
+        if base is None:
+            return
+        sets = vsg_plot.vsgSets(os.path.join(base, VSG_DIR))
+        if not sets:
+            QMessageBox.warning(self, title, "Nenhum VSG em %s: calcule antes "
+                                "com o botao VSG." % os.path.join(base, VSG_DIR))
+            return
+        cfg = self.noiseSettings
+        chosen = sets[0]
+        if len(sets) > 1:
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Plotar VSG -- escolha os VSGs")
+            form = QFormLayout(dlg)
+            combo = QComboBox()
+            for k, vs in enumerate(sets):
+                combo.addItem(vs['label'], k)
+                if vs['dir'] == cfg.get('vsg_plot_dir'):
+                    combo.setCurrentIndex(k)
+            form.addRow("VSGs (NOISE/VSG):", combo)
+            form.addRow(QLabel("<i>Depois clique no mapa o receptor de referencia "
+                               "(fonte virtual, estrelas verdes).</i>"))
+            bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            bb.accepted.connect(dlg.accept)
+            bb.rejected.connect(dlg.reject)
+            form.addRow(bb)
+            if dlg.exec_() != QDialog.Accepted:
+                return
+            chosen = sets[combo.currentData()]
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            index = vsg_plot.VSGIndex(chosen)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, title, "Nao foi possivel ler os VSGs:\n%s" % e)
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not index.sources:
+            QMessageBox.warning(self, title, "Nenhuma fonte virtual em %s." % chosen['dir'])
+            return
+        cfg['vsg_plot_dir'] = chosen['dir']
+        self._vsgIndex = index
+        m = index.meta or {}
+        if m.get('lines') and m.get('receivers'):
+            self._showMicroseismLines(m['receivers'], m['lines'],
+                                      index.params.get('noise_file', ''))
+        self._vsgSourcesLayer(index)
+        if self._vsgWin is not None:
+            try:
+                self._vsgWin.setIndex(index)
+            except RuntimeError:               # window already deleted
+                self._vsgWin = None
+        if self._vsgWin is None:
+            self._vsgWin = vsg_plot.VSGWindow(
+                self, index, on_select=self._vsgSelected,
+                plot_dir=self._plotDir(), seaview=self._openSeaView)
+            self._vsgWin.destroyed.connect(self._vsgClosed)
+        if self.map_canvas.mapTool() is not self.tool_vsgpick:
+            self._prevMapTool = self.map_canvas.mapTool()
+        self.map_canvas.setMapTool(self.tool_vsgpick)
+        self.statusbar.showMessage(
+            "Plotar VSG: clique no mapa o receptor de referencia (fonte virtual, "
+            "estrela verde); cada clique plota outro VSG", 20000)
+        self._vsgWin.show()
+        self._vsgWin.select(0)
+
+    def _vsgSourcesLayer(self, index):
+        fields = [('vsg', QVariant.String), ('linha', QVariant.Int),
+                  ('receptor', QVariant.Int), ('profundidade', QVariant.Double)]
+        lay = self._memLayer('Point', fields)
+        feats = []
+        for s in index.sources:
+            f = QgsFeature(lay.fields())
+            f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(s['x'], s['y'])))
+            f.setAttributes([str(s['id']), s['line'], s['obn'], s['z']])
+            feats.append(f)
+        lay.dataProvider().addFeatures(feats)
+        lay.updateExtents()
+        for key in ('vsg_receivers', 'vsg_master'):
+            if key in self.layers:
+                self._unloadLayer(key)
+        self._addGeneratedLayer(
+            'vsg_sources', 'Fontes virtuais (VSG) -- %s (%d)'
+            % (os.path.basename(index.dir), len(index.sources)), lay, index.dir,
+            'point', style=dict(color=QColor('#007a3d'), size=3.5, shape='star'))
+        self.refreshCanvas()
+
+    def _vsgSelected(self, i):
+        """Map layers of the VSG shown: reference receiver and receivers."""
+        index = self._vsgIndex
+        if index is None:
+            return
+        s = index.sources[i]
+        h = index.files[s['file']][3]
+        rows = s['rows']
+        fields = [('id', QVariant.String), ('linha', QVariant.Int),
+                  ('receptor', QVariant.Int), ('offset', QVariant.Double)]
+        lay = self._memLayer('Point', fields)
+        feats = []
+        for r in rows:
+            f = QgsFeature(lay.fields())
+            f.setGeometry(QgsGeometry.fromPointXY(
+                QgsPointXY(float(h['rec_x'][r]), float(h['rec_y'][r]))))
+            f.setAttributes([str(int(h['obn_id'][r])), int(h['linenum'][r]),
+                             int(h['rcv'][r]), float(h['offset'][r])])
+            feats.append(f)
+        lay.dataProvider().addFeatures(feats)
+        lay.updateExtents()
+        self._addGeneratedLayer(
+            'vsg_receivers', 'Receptores do VSG L%d R%d (%d)'
+            % (s['line'], s['obn'], len(rows)), lay, index.dir, 'point',
+            style=dict(color=QColor('#e6007e'), size=2.6, shape='circle'))
+        lay = self._memLayer('Point', [('vsg', QVariant.String),
+                                       ('linha', QVariant.Int),
+                                       ('receptor', QVariant.Int)])
+        f = QgsFeature(lay.fields())
+        f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(s['x'], s['y'])))
+        f.setAttributes([str(s['id']), s['line'], s['obn']])
+        lay.dataProvider().addFeatures([f])
+        lay.updateExtents()
+        self._addGeneratedLayer(
+            'vsg_master', 'Fonte virtual A = L%d R%d' % (s['line'], s['obn']),
+            lay, index.dir, 'point',
+            style=dict(color=QColor('#ffd400'), size=6.0, shape='star'))
+        self.refreshCanvas()
+
+    def _vsgPicked(self, point, button=None):
+        index, win = self._vsgIndex, self._vsgWin
+        if index is None or win is None:
+            self.map_canvas.setMapTool(self._prevMapTool or self.tool_pan_tool)
+            return
+        on = self._vsgOnMsLine(index, point)
+        if on is not None:
+            if on[0] is None:
+                self.statusbar.showMessage(
+                    "A linha %d nao tem VSG neste conjunto (%s)"
+                    % (on[1], os.path.basename(index.dir)), 8000)
+                return
+            win.show()
+            win.raise_()
+            win.select(on[0])
+            return
+        i, d = index.nearest(point.x(), point.y())
+        tol = 8 * self.map_canvas.mapUnitsPerPixel()
+        tol = max(tol, 0.5 * index.spacing)
+        if d > tol:
+            self.statusbar.showMessage(
+                "Nenhuma fonte virtual perto do clique (a mais proxima: L%d R%d "
+                "a %.0f m)" % (index.sources[i]['line'], index.sources[i]['obn'],
+                               d), 8000)
+            return
+        win.show()
+        win.raise_()
+        win.select(i)
+
+    def _vsgOnMsLine(self, index, point):
+        """ Click on (near) a feature of 'ms_lines': (i, line) with i = the
+        virtual source of that line nearest to the click (None if the set
+        has no VSG of that line); None when the click is off the feature. """
+        lay = self.layers.get('ms_lines')
+        if lay is None or not self._isVisible('ms_lines'):
+            return None
+        pg = QgsGeometry.fromPointXY(QgsPointXY(point.x(), point.y()))
+        tol = 12 * self.map_canvas.mapUnitsPerPixel()
+        best = None
+        for f in lay.getFeatures():
+            d = f.geometry().distance(pg)
+            if d <= tol and (best is None or d < best[0]):
+                best = (d, int(f['linha']))
+        if best is None:
+            return None
+        line = best[1]
+        cand = [k for k, s in enumerate(index.sources) if s['line'] == line]
+        if not cand:
+            return (None, line)
+        xy = index.xy[cand]
+        k = int(np.argmin(np.hypot(xy[:, 0] - point.x(), xy[:, 1] - point.y())))
+        return (cand[k], line)
+
+    def _vsgClosed(self, *_):
+        self._vsgWin = None
+        if self.map_canvas.mapTool() is self.tool_vsgpick:
+            self.map_canvas.setMapTool(self._prevMapTool or self.tool_pan_tool)
+
+    def _noiseCorrParams(self, data):
+        meta = data['meta']
+        cfg = self.noiseSettings
+        return (cfg['dir_fmin'] or meta.get('fmin', 5.0),
+                cfg['dir_fmax'] or meta.get('fmax', 80.0),
+                cfg['dir_c'] or meta.get('c', 1500.0))
+
+    def _plotDir(self):
+        """<Work Directory>/NOISE/PLOT: the .cseis written for SeaView."""
+        base = self._noiseDir()
+        if base is None:
+            raise ValueError("nao foi possivel criar a pasta %s" % NOISE_DIR)
+        d = os.path.join(base, 'PLOT')
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _plotBase(self, path):
+        paths = self._noisePaths(path)
+        base = os.path.splitext(os.path.basename(paths[0]))[0]
+        return base if len(paths) == 1 else base + '_e_outros'
+
+    def _noiseTracesCseis(self, data, path, line=None):
+        """Traces of one line (None = all, sorted by line/OBN) -> .cseis for
+        SeaView: ffid/linenum = line, chan/rcv = OBN, rec_x/rec_y/rec_wdep
+        = OBN, sou_x/sou_y/sou_z = modelled source (depth), offset =
+        horizontal source-OBN distance."""
+        lines, obns = noise.lineObn(data['ids'])
+        sel = np.arange(len(lines)) if line is None else np.flatnonzero(lines == line)
+        sel = sel[np.lexsort((obns[sel], lines[sel]))]
+        src = data['meta'].get('source')
+        x, y, z = data['x'], data['y'], data['z']
+        heads = []
+        for i in sel:
+            h = dict(ffid=lines[i], linenum=lines[i], chan=obns[i], rcv=obns[i],
+                     obn_id=noise._idNumber(data['ids'][i]), rec_x=x[i], rec_y=y[i],
+                     rec_wdep=z[i], rec_elev=-z[i])
+            if src:
+                h.update(sou_x=src[0], sou_y=src[1], sou_z=src[2], sou_elev=-src[2],
+                         offset=math.hypot(x[i] - src[0], y[i] - src[1]))
+            heads.append(h)
+        out = os.path.join(self._plotDir(), '%s_%s.cseis' % (
+            self._plotBase(path), 'todas' if line is None else 'L%04d' % line))
+        tr = data['traces'][sel]
+        cfg = self.noiseSettings
+        if cfg['dir_fmin'] or cfg['dir_fmax']:          # band given: filter
+            fmin, fmax, _ = self._noiseCorrParams(data)
+            tr = np.vstack([noise._bandpass(t, data['fs'], fmin, fmax)
+                            for t in tr]).astype(np.float32)
+        noise.writeCseis(out, tr, data['fs'], heads)
+        return out
+
+    def _noiseGatherCseis(self, data, path, master):
+        """Correlation of the master OBN with every OBN of its line (lag
+        -T..T, each trace normalised to its peak) -> .cseis for SeaView.
+        offset = signed distance to the master along the line (negative =
+        lower OBN numbers), source = master OBN, sou_x/sou_y = master,
+        delay_time = -T ms, asym = (Ec - Ea)/(Ec + Ea); the master's own
+        trace is its autocorrelation."""
+        lines, obns = noise.lineObn(data['ids'])
+        line = lines[master]
+        sel = np.flatnonzero(lines == line)
+        sel = sel[np.argsort(obns[sel])]
+        x, y, z = data['x'], data['y'], data['z']
+        fmin, fmax, vel = self._noiseCorrParams(data)
+        dist = np.hypot(x[sel] - x[master], y[sel] - y[master])
+        T = self.noiseSettings.get('plot_maxlag') or min(float(dist.max()) / vel + 0.5, 300.0)
+        lags, cc = noise.correlate(data['traces'], master, sel, data['fs'], fmin,
+                                   fmax, self.noiseSettings['seg_len'],
+                                   self.noiseSettings['whiten'], T)
+        cc /= np.maximum(np.abs(cc).max(axis=1, keepdims=True), 1e-30)
+        asym = noise.asymmetry(lags, cc, np.hypot(dist, z[sel] - z[master]) / vel + 0.25)
+        heads = []
+        for m, i in enumerate(sel):
+            sign = -1 if obns[i] < obns[master] else 1
+            heads.append(dict(ffid=line, linenum=line, chan=obns[i], rcv=obns[i],
+                              obn_id=noise._idNumber(data['ids'][i]),
+                              source=obns[master], offset=sign * dist[m],
+                              sou_x=x[master], sou_y=y[master],
+                              rec_x=x[i], rec_y=y[i], rec_wdep=z[i], rec_elev=-z[i],
+                              delay_time=lags[0] * 1000.0, asym=asym[m]))
+        defs = noise.CSEIS_HEADERS + [
+            ('asym', 'f', 'Asymmetry (Ec-Ea)/(Ec+Ea) of the correlation with the master')]
+        out = os.path.join(self._plotDir(), '%s_corr_L%04d_N%04d.cseis'
+                           % (self._plotBase(path), line, obns[master]))
+        noise.writeCseis(out, cc, data['fs'], heads, defs)
+        return out
+
+    def _noiseAsymmetryQC(self, data, path, master):
+        """QC window: master autocorrelation (symmetric), cross-correlations
+        with the k nearest OBNs (causal red / acausal blue) and the
+        asymmetry vs azimuth with the least-squares direction."""
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
+                                                       NavigationToolbar2QT)
+        cfg = self.noiseSettings
+        x, y, z = data['x'], data['y'], data['z']
+        lines, obns = noise.lineObn(data['ids'])
+        fmin, fmax, vel = self._noiseCorrParams(data)
+        d2 = np.hypot(x - x[master], y - y[master])
+        d2[master] = np.inf
+        nb = np.array(noise.sectorNeighbours(
+            np.asarray(x, float), np.asarray(y, float), master, int(cfg['k']),
+            cfg.get('dmax') or noise.autoDmax(x, y)), dtype=int)
+        if len(nb) == 0:
+            raise ValueError("o arquivo tem um OBN so")
+        d3 = np.sqrt(d2[nb] ** 2 + (z[nb] - z[master]) ** 2)
+        T = cfg.get('plot_maxlag') or min(float(d3.max()) / vel + 0.5, 300.0)
+        lags, cc = noise.correlate(data['traces'], master, [master] + list(nb),
+                                   data['fs'], fmin, fmax, cfg['seg_len'],
+                                   cfg['whiten'], T)
+        cc /= np.maximum(np.abs(cc).max(axis=1, keepdims=True), 1e-30)
+        win = np.concatenate([[0.25], d3 / vel + 0.25])
+        asym = noise.asymmetry(lags, cc, win)
+        # unit vectors neighbour -> master; a ~ d . e  (least squares)
+        e = np.column_stack([x[master] - x[nb], y[master] - y[nb]])
+        e /= np.maximum(np.linalg.norm(e, axis=1), 1e-9)[:, None]
+        theta = np.degrees(np.arctan2(e[:, 0], e[:, 1])) % 360
+        dvec = np.linalg.lstsq(e, asym[1:], rcond=None)[0]
+        phi = math.degrees(math.atan2(dvec[0], dvec[1])) % 360
+        amp = float(np.linalg.norm(dvec))
+        src = data['meta'].get('source')
+        true_az = noise.azimuthFrom((x[master], y[master]), src) if src else None
+        order = np.argsort(theta)
+        label = "L%d OBN %d" % (lines[master], obns[master])
+
+        fig = Figure(figsize=(12, 8), constrained_layout=True)
+        gs = fig.add_gridspec(2, 2, width_ratios=[1.25, 1], height_ratios=[1, 2.2])
+        ax0 = fig.add_subplot(gs[0, 0])
+        ax0.plot(lags, cc[0], color='k', lw=0.8)
+        ax0.fill_between(lags, cc[0], 0, where=lags > 0, color='#d32f2f', alpha=0.35)
+        ax0.fill_between(lags, cc[0], 0, where=lags < 0, color='#1976d2', alpha=0.35)
+        ax0.set_xlim(-min(T, 1.0), min(T, 1.0))
+        ax0.set_title("Autocorrelacao de %s -- sempre simetrica (a = %+.2f)"
+                      % (label, asym[0]), fontsize=10)
+        ax0.set_xlabel("atraso tau (s)")
+        ax0.axvline(0, color='gray', lw=0.5)
+
+        ax1 = fig.add_subplot(gs[1, 0])
+        for row, m in enumerate(order):
+            tr = cc[m + 1] * 0.45 + row
+            ax1.plot(lags, tr, color='k', lw=0.5)
+            ax1.fill_between(lags, tr, row, where=(lags > 0) & (tr > row),
+                             color='#d32f2f', alpha=0.6, lw=0)
+            ax1.fill_between(lags, tr, row, where=(lags < 0) & (tr > row),
+                             color='#1976d2', alpha=0.6, lw=0)
+            w = win[m + 1]
+            ax1.plot([-w, -w], [row - 0.4, row + 0.4], color='gray', lw=0.6, ls=':')
+            ax1.plot([w, w], [row - 0.4, row + 0.4], color='gray', lw=0.6, ls=':')
+        ax1.set_yticks(range(len(order)))
+        ax1.set_yticklabels(["L%d N%d  az %3.0f  a=%+.2f" % (
+            lines[nb[m]], obns[nb[m]], theta[m], asym[m + 1]) for m in order],
+            fontsize=8, family='monospace')
+        ax1.set_xlim(-T, T)
+        ax1.set_ylim(-0.7, len(order) - 0.3)
+        ax1.axvline(0, color='gray', lw=0.5)
+        ax1.set_xlabel("atraso tau (s)   [azul: acausal  |  vermelho: causal]")
+        ax1.set_title("Correlacao cruzada %s x vizinhos -- C(tau) = sum u_mestre(t) "
+                      "u_viz(t+tau)" % label, fontsize=10)
+
+        ax2 = fig.add_subplot(gs[1, 1])
+        tt = np.linspace(0, 360, 361)
+        ax2.axhline(0, color='gray', lw=0.5)
+        ax2.plot(tt, amp * np.cos(np.radians(tt - phi)), color='#2e7d32', lw=1.2,
+                 label="ajuste a = %.2f cos(az - %.1f)" % (amp, phi))
+        ax2.scatter(theta, asym[1:], color='k', zorder=3, s=22, label="pares")
+        ax2.axvline(phi, color='#2e7d32', ls='--', lw=1,
+                    label="direcao estimada %.1f graus" % phi)
+        if true_az is not None:
+            ax2.axvline(true_az, color='#d00000', ls=':', lw=1.4,
+                        label="fonte modelada %.1f graus (erro %+.1f)"
+                        % (true_az, (phi - true_az + 180) % 360 - 180))
+        ax2.set_xlim(0, 360)
+        ax2.set_xticks(range(0, 361, 45))
+        ax2.set_ylim(-1.05, 1.05)
+        ax2.set_xlabel("azimute vizinho -> mestre (graus)")
+        ax2.set_ylabel("assimetria a = (Ec - Ea) / (Ec + Ea)")
+        ax2.set_title("Assimetria x azimute", fontsize=10)
+        ax2.legend(fontsize=8, loc='lower left')
+
+        ax3 = fig.add_subplot(gs[0, 1])
+        ax3.text(0.0, 1.0,
+                 "Como ler:\n"
+                 "- a autocorrelacao de um OBN e sempre simetrica: sozinha\n"
+                 "  nao diz de onde vem o ruido;\n"
+                 "- na correlacao com um vizinho a energia fica do lado\n"
+                 "  causal (tau > 0, vermelho) quando o ruido chega antes no\n"
+                 "  mestre, e do lado acausal (azul) quando chega antes no\n"
+                 "  vizinho; o pico fica perto de tau = (r_viz - r_mestre)/c;\n"
+                 "- a > 0: fonte do lado do mestre; a varia como cosseno do\n"
+                 "  azimute do par, e o maximo do ajuste e a direcao do ruido.\n\n"
+                 "Arquivo: %s\nBanda %.1f-%.1f Hz, c = %.0f m/s, janela %.0f s,\n"
+                 "branqueamento %s; janela da assimetria |tau| <= d/c + 0.25 s"
+                 % (self._noiseFilesLabel(path), fmin, fmax, vel, cfg['seg_len'],
+                    'sim' if cfg['whiten'] else 'nao'),
+                 va='top', ha='left', fontsize=9, transform=ax3.transAxes)
+        ax3.axis('off')
+        fig.suptitle("QC da assimetria da correlacao -- %s: ruido vindo de %.1f graus"
+                     % (label, phi), fontsize=12)
+
+        win_dlg = QDialog(self)
+        win_dlg.setAttribute(Qt.WA_DeleteOnClose)
+        win_dlg.setWindowTitle("QC da assimetria -- %s" % label)
+        lay_ = QVBoxLayout(win_dlg)
+        canvas = FigureCanvasQTAgg(fig)
+        lay_.addWidget(NavigationToolbar2QT(canvas, win_dlg))
+        lay_.addWidget(canvas, 1)
+        win_dlg.resize(1200, 820)
+        win_dlg.show()
+        return win_dlg, fig
+
+    def _addGeneratedLayer(self, key, title, layer, path, geom, prev=None,
+                           top=True, style=None, **extra):
+        """ Add a computed layer under its fixed `key`. `prev` = (style,
+        layer-order position, visible) of the layer it replaces, kept; a
+        new one goes on top (or at the bottom with top=False). `extra`
+        goes into its dynDefs entry (bathy source, zrange, ...); `style`
+        overrides the default style of a brand-new layer. """
+        if prev is None and key in self.layers:      # replacing it here
+            prev = (self.styles.get(key), self.layerOrder.index(key),
+                    self._isVisible(key))
+            self._unloadLayer(key)
+        old_style, pos, visible = prev or (None, None, True)
+        old_style = self._pendingStyle.pop(key, None) or old_style
+        self.dynDefs[key] = dict(title=title, geom=geom, source=path,
+                                 file=path, generated=True, **extra)
+        self.styles[key] = old_style or dict(dict(
+            color=QColor(BATHY_CONTOUR_COLOR), size=2.0, opacity=1.0,
+            shape='circle', width=0.4, fill=False), **(style or {}))
+        layer.setName(title)
+        layer.setCustomProperty('prm_file', path)
+        self.project.addMapLayer(layer, False)
+        self.layers[key] = layer
+        if key in self.layerOrder:
+            self.layerOrder.remove(key)
+        if pos is None:
+            pos = 0 if top else len(self.layerOrder)
+        self.layerOrder.insert(min(pos, len(self.layerOrder)), key)
+        self._setVisible(key, visible)
+        if geom == 'raster':
+            self._applyRasterRenderer(key)
+        else:
+            self._applyStyle(key)
+
+    # ------------------------------------------------------------------
     # LAYER ORDER panel
     # ------------------------------------------------------------------
     @staticmethod
@@ -892,8 +5311,19 @@ class MainWindow(QMainWindow):
         color = st['color'].name()
         kind = self._geomKind(key)
         if kind == 'line':
-            return QgsLineSymbol.createSimple({'color': color,
-                                               'width': str(st.get('width', 0.5))})
+            sym = QgsLineSymbol.createSimple({'color': color,
+                                              'width': str(st.get('width', 0.5))})
+            if self._def(key).get('arrows'):       # arrow head at the end
+                head = QgsSimpleMarkerSymbolLayer(
+                    Qgis.MarkerShape.ArrowHeadFilled,
+                    2.0 + 3.0 * float(st.get('width', 0.5)))
+                head.setColor(st['color'])
+                head.setStrokeColor(st['color'])
+                ml = QgsMarkerLineSymbolLayer()
+                ml.setPlacements(Qgis.MarkerLinePlacement.LastVertex)
+                ml.setSubSymbol(QgsMarkerSymbol([head]))
+                sym.appendSymbolLayer(ml)
+            return sym
         if kind == 'polygon':
             fill = QColor(st['color'])
             fill.setAlpha(90)
@@ -923,6 +5353,9 @@ class MainWindow(QMainWindow):
     def _symbolPixmap(self, key, size=16):
         """Preview of the layer's current marker (with its opacity)."""
         st = self.styles[key]
+        if self._geomKind(key) == 'raster':
+            return self._rampPixmap(self._def(key)['stops'], size, size,
+                                    st['opacity'])
         src = QgsSymbolLayerUtils.symbolPreviewPixmap(self._layerSymbol(key),
                                                       QSize(size, size))
         pm = QPixmap(src.size())
@@ -932,6 +5365,34 @@ class MainWindow(QMainWindow):
         p.drawPixmap(0, 0, src)
         p.end()
         return pm
+
+    @staticmethod
+    def _rampPixmap(stops, w, h, opacity=1.0, horizontal=False):
+        """Color ramp (shallow at the top / left) for raster layers."""
+        pm = QPixmap(w, h)
+        pm.fill(Qt.transparent)
+        zmin, zmax = stops[0][0], stops[-1][0]
+        grad = QLinearGradient(0, 0, w if horizontal else 0, 0 if horizontal else h)
+        for lv, rgb in stops:
+            t = 0.0 if zmax <= zmin else (lv - zmin) / (zmax - zmin)
+            grad.setColorAt(t, QColor(*rgb))
+        p = QPainter(pm)
+        p.setOpacity(opacity)
+        p.fillRect(0, 0, w, h, grad)
+        p.setOpacity(1.0)
+        p.setPen(QColor(90, 90, 90))
+        p.drawRect(0, 0, w - 1, h - 1)
+        p.end()
+        return pm
+
+    def _countText(self, key):
+        """'(n)' features, or the value range for a raster layer."""
+        d = self._def(key)
+        if self._geomKind(key) == 'raster':
+            if d.get('beam'):
+                return "(%.0f a %.0f dB)" % (d['stops'][0][0], d['stops'][-1][0])
+            return "(%.1f - %.1f m)" % (d['stops'][0][0], d['stops'][-1][0])
+        return "(%d)" % self.layers[key].featureCount()
 
     def _updateLayerOrderPanel(self):
         lst = self.layerOrderList
@@ -944,7 +5405,7 @@ class MainWindow(QMainWindow):
                     continue
                 title = self._title(key)
                 item = QListWidgetItem(QIcon(self._symbolPixmap(key)),
-                                       "%s  (%d)" % (title, layer.featureCount()))
+                                       "%s  %s" % (title, self._countText(key)))
                 item.setData(Qt.UserRole, key)
                 item.setToolTip("%s -- %s\nDuplo clique / botao direito: "
                                 "estilo, renomear, remover"
@@ -997,15 +5458,44 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self.refreshCanvas)
         self._saveParams()
 
+    def _editLayer(self, key):
+        """Double click in LAYER ORDER: the bathymetry dialogs for the
+        bathymetry layers, Layer Preferences for the others."""
+        d = self.dynDefs.get(key, {})
+        if d.get('bathy') and d['geom'] == 'raster':
+            self.editRasterColors(d['bathy'])
+        elif d.get('bathy'):
+            self.editContours(d['bathy'])
+        else:
+            self.editLayerStyle(key)
+
     def _layerOrderContextMenu(self, pos):
         lst = self.layerOrderList
         item = lst.itemAt(pos)
         key = item.data(Qt.UserRole) if item is not None else None
         menu = QMenu(self)
         if key:
-            menu.addAction('Layer Preferences (simbolo, cor, tamanho, opacidade)...'
+            if not self.dynDefs.get(key, {}).get('bathy'):
+                menu.addAction('Layer Preferences (simbolo, cor, tamanho, opacidade)...'
                            ).triggered.connect(lambda _=False: self.editLayerStyle(key))
-            if key in self.dynDefs:
+            bsrc = self.dynDefs.get(key, {}).get('bathy')
+            if bsrc and self._geomKind(key) == 'raster':
+                menu.addAction('Escala de cores / intervalos (raster)...'
+                               ).triggered.connect(
+                    lambda _=False: self.editRasterColors(bsrc))
+                menu.addAction('Curvas de nivel: intervalo e cores...'
+                               ).triggered.connect(
+                    lambda _=False: self.editContours(bsrc))
+                menu.addAction('Recalcular batimetria').triggered.connect(
+                    lambda _=False: self.computeBathymetry(bsrc))
+            elif bsrc:
+                menu.addAction('Curvas de nivel: intervalo e cores...'
+                               ).triggered.connect(
+                    lambda _=False: self.editContours(bsrc))
+                menu.addAction('Escala de cores / intervalos (raster)...'
+                               ).triggered.connect(
+                    lambda _=False: self.editRasterColors(bsrc))
+            if key in self.dynDefs and not bsrc:
                 menu.addAction('Renomear camada...').triggered.connect(
                     lambda _=False: self.renameLayer(key))
             menu.addAction('Zoom na camada').triggered.connect(
@@ -1037,19 +5527,40 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Legend
     # ------------------------------------------------------------------
+    def _legendTicks(self, key):
+        """ (values, labels, caption) of the color bar of a raster layer in
+        the legend: every 5 dB for the beamforming map (0 dB = peak), min /
+        middle / max (m) for a bathymetry raster. """
+        d = self._def(key)
+        lo, hi = d['stops'][0][0], d['stops'][-1][0]
+        if d.get('beam'):
+            vals = [v for v in range(int(math.ceil(lo / 5.0)) * 5, int(hi) + 1, 5)]
+            return (vals, ["%d" % v for v in vals],
+                    "dB do pico (0 = fonte mais provavel; -3 = metade)")
+        vals = [lo, (lo + hi) / 2.0, hi]
+        return vals, ["%.0f" % v for v in vals], "m"
+
     def _buildLegendPixmap(self, keys):
         font = self.font()
         title_font = self.font()
         title_font.setBold(True)
-        fm, tfm = QFontMetrics(font), QFontMetrics(title_font)
+        small = self.font()
+        small.setPointSizeF(max(self.font().pointSizeF() * 0.85, 6.0))
+        fm, tfm, sfm = QFontMetrics(font), QFontMetrics(title_font), QFontMetrics(small)
         icon, pad, gap = 16, 8, 6
+        bar_w, bar_h = 200, 12
         row_h = max(icon, fm.height()) + 4
-        rows = ["%s  (%d)" % (self._title(k), self.layers[k].featureCount())
-                for k in keys]
+        rows = ["%s  %s" % (self._title(k), self._countText(k)) for k in keys]
+        bars = {k: self._legendTicks(k) for k in keys
+                if self._geomKind(k) == 'raster' and self._def(k).get('stops')}
+        bar_block = bar_h + 2 + sfm.height() * 2 + 6     # bar, ticks, caption
         title = "LEGENDA"
         w = max([tfm.width(title) + 24] +
-                [icon + gap + fm.width(r) for r in rows]) + 2 * pad
-        h = pad + tfm.height() + 4 + row_h * len(rows) + pad
+                [icon + gap + fm.width(r) for r in rows] +
+                [icon + gap + max(bar_w, sfm.width(t[2])) + sfm.width("-00") // 2
+                 for t in bars.values()]) + 2 * pad
+        h = (pad + tfm.height() + 4 + row_h * len(rows) + bar_block * len(bars)
+             + pad)
         pm = QPixmap(w, h)
         pm.fill(Qt.transparent)
         p = QPainter(pm)
@@ -1068,6 +5579,25 @@ class MainWindow(QMainWindow):
             p.drawText(pad + icon + gap, y + (row_h + fm.ascent() - fm.descent()) // 2,
                        text)
             y += row_h
+            if key in bars:
+                vals, labels, caption = bars[key]
+                stops = self._def(key)['stops']
+                lo, hi = stops[0][0], stops[-1][0]
+                x0 = pad + icon + gap
+                p.drawPixmap(x0, y, self._rampPixmap(
+                    stops, bar_w, bar_h, self.styles[key]['opacity'],
+                    horizontal=True))
+                p.setFont(small)
+                p.setPen(QColor(40, 40, 40))
+                for v, lab in zip(vals, labels):
+                    t = 0.0 if hi <= lo else (v - lo) / (hi - lo)
+                    xt = x0 + int(round(t * (bar_w - 1)))
+                    p.drawLine(xt, y + bar_h, xt, y + bar_h + 3)
+                    p.drawText(xt - sfm.width(lab) // 2,
+                               y + bar_h + 3 + sfm.ascent(), lab)
+                p.drawText(x0, y + bar_h + 3 + sfm.height() + sfm.ascent(), caption)
+                p.setFont(font)
+                y += bar_block
         p.end()
         return pm
 
@@ -1140,8 +5670,11 @@ class MainWindow(QMainWindow):
         self.map_canvas.zoomOut()
 
     def _toolbarContextMenu(self, pos):
-        if self.toolbar.actionAt(pos) is self.connect_action:
+        act = self.toolbar.actionAt(pos)
+        if act is self.connect_action:
             self.connectModeMenu.exec_(self.toolbar.mapToGlobal(pos))
+        elif act is self.actionReceivers:
+            self.receiversMenu.exec_(self.toolbar.mapToGlobal(pos))
 
     def createPopupMenu(self):
         """No QMainWindow right-click popup ("Map Tools" toolbar toggle) on
@@ -1284,7 +5817,8 @@ class MainWindow(QMainWindow):
         fill_shapes()
         if kind == 'point':
             form.addRow("Simbolo:", shape_box)
-        form.addRow("Cor:", color_btn)
+        if kind != 'raster':
+            form.addRow("Cor:", color_btn)
 
         size = QDoubleSpinBox()
         size.setRange(0.5, 20.0)
@@ -1302,7 +5836,7 @@ class MainWindow(QMainWindow):
         fill_chk.setChecked(bool(st.get('fill')))
         if kind == 'point':
             form.addRow("Tamanho:", size)
-        else:
+        elif kind != 'raster':
             form.addRow("Largura da linha:", width)
         if kind == 'polygon':
             form.addRow("Preenchimento:", fill_chk)
@@ -1366,7 +5900,8 @@ class MainWindow(QMainWindow):
         dlg.exec_()
 
     def showHelp(self):
-        self._showHtmlDialog("Manual", HELP_HTML)
+        # wide enough for the figures (e.g. the microseism one, 940 px)
+        self._showHtmlDialog("Manual", HELP_HTML, 1000, 750)
 
     def showAbout(self):
         QMessageBox.about(self, "About",
@@ -1399,6 +5934,8 @@ class MainWindow(QMainWindow):
             'legend_visible': self.legendVisible,
             'panel_geometry': dict(self.panelGeom),
             'gpkg_styles': dict(self.gpkgStyles),
+            'bathy_settings': {s: dict(v) for s, v in self.bathySettings.items()},
+            'noise_settings': dict(self.noiseSettings),
         }
         for key in LAYER_DEFS:
             st = self.styles[key]
@@ -1447,6 +5984,22 @@ class MainWindow(QMainWindow):
             self.panelGeom = {k: v for k, v in geom.items()
                               if isinstance(v, list) and len(v) == 2
                               and all(isinstance(n, (int, float)) for n in v)}
+        bs = params.get('bathy_settings')
+        if isinstance(bs, dict):
+            for src, vals in bs.items():
+                if src in self.bathySettings and isinstance(vals, dict):
+                    self.bathySettings[src] = dict(BATHY_DEFAULTS, **{
+                        k: v for k, v in vals.items() if k in BATHY_DEFAULTS})
+        ns = params.get('noise_settings')
+        if isinstance(ns, dict) and ns.get('ms_version') != noise.MICRO_VERSION:
+            # microseism model changed: its saved settings -> new defaults
+            ns = {k: v for k, v in ns.items() if not k.startswith('ms_')}
+        if isinstance(ns, dict):
+            self.noiseSettings = dict(NOISE_DEFAULTS, **{
+                k: v for k, v in ns.items() if k in NOISE_DEFAULTS})
+            dc = self.noiseSettings.get('dir_c')
+            if dc and not (NOISE_C_RANGE[0] <= dc <= NOISE_C_RANGE[1]):
+                self.noiseSettings['dir_c'] = None     # e.g. a 2 m/s typo
         gs = params.get('gpkg_styles')
         if isinstance(gs, dict):
             self.gpkgStyles = {k: v for k, v in gs.items() if isinstance(v, dict)}
@@ -1625,9 +6178,9 @@ class MainWindow(QMainWindow):
                            p[key + '_opacity'], loaded))
         for key, d in self.dynDefs.items():
             st, layer = self.styles[key], self.layers[key]
-            rows.append("<b>%s</b> (GPKG, %s): %s, %s -- %d features, %s, %s"
+            rows.append("<b>%s</b> (GPKG, %s): %s, %s -- %s, %s, %s"
                         % (d['title'], d['geom'], os.path.basename(d['file']),
-                           st['color'].name(), layer.featureCount(),
+                           st['color'].name(), self._countText(key),
                            layer.crs().authid(),
                            "visible" if self._isVisible(key) else "hidden"))
         lines.append("<br>".join(rows) + "</p>")

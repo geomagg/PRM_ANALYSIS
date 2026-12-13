@@ -360,6 +360,18 @@ class infoTool(QgsMapToolIdentify):
         found = self.identify(event.x(), event.y(),
                               self.TopDownStopAtFirst, self.VectorLayer)
         if not found:
+            # no point/line under the cursor: value of a raster there
+            # (e.g. the interpolated depth of the bathymetry raster)
+            found = self.identify(event.x(), event.y(),
+                                  self.TopDownStopAtFirst, self.RasterLayer)
+            if not found:
+                return
+            pt = self.toMapCoordinates(event.pos())
+            info = ["%s: %s" % (k, v) for k, v in found[0].mAttributes.items()]
+            info.append("X/Y: %0.1f, %0.1f" % (pt.x(), pt.y()))
+            QMessageBox.information(self.windows,
+                                    "Info -- %s" % found[0].mLayer.name(),
+                                    "\n".join(info))
             return
 
         layer = found[0].mLayer
