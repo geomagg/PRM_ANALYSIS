@@ -914,7 +914,7 @@ CSEIS_HEADERS = [
     ('time_samp1_us', 'i', 'Absolute time of first sample [us], fraction'),
     ('trcno', 'i', 'Trace number'),
     ('ffid', 'i', 'Field file ID number'),
-    ('chan', 'i', 'Channel number'),
+    ('chan', 'i', 'Channel number (1: one component; the receiver is rcv)'),
     ('linenum', 'i', 'Line number'),
     ('rcv', 'i', 'Receiver station number'),
     ('obn_id', 'i', 'Receiver id (first 4 digits = line, last 4 = node)'),
@@ -1044,7 +1044,7 @@ def saveCseis(path, traces, ids, rx, ry, rz, fs, meta):
     src = meta.get('source')
     heads = []
     for i in range(len(ids)):
-        h = dict(ffid=lines[i], linenum=lines[i], chan=obns[i], rcv=obns[i],
+        h = dict(ffid=lines[i], linenum=lines[i], chan=1, rcv=obns[i],
                  obn_id=_idNumber(ids[i]), rec_x=rx[i], rec_y=ry[i],
                  rec_wdep=rz[i], rec_elev=-rz[i])
         if src:
@@ -1057,6 +1057,104 @@ def saveCseis(path, traces, ids, rx, ry, rz, fs, meta):
 
 
 _LN_RE = re.compile(r'[Ll]0*(\d+)\D{0,3}[Nn]0*(\d+)')
+# a recorded line file: L<line>[_...].cseis (e.g. DATA/L1281.cseis)
+_L_RE = re.compile(r'^[Ll]0*(\d{1,4})(?!\d)')
+
+
+def traceIds(h, path, n, first=0):
+    """ (ids, x, y, z) of the n traces of a .cseis from its headers `h`:
+    the id from obn_id, else linenum/rcv, else the L<line>N<obn> of the
+    file name, else L<line> of the file name + rcv, else ffid/chan; x, y,
+    z (depth) NaN when the file has none; ids without any of these =
+    line 0, node = first + position. """
+    name = os.path.basename(path)
+    m = _LN_RE.search(name)
+    ml = _L_RE.match(name)
+
+    def get(k):
+        return h[k].astype(float) if k in h else np.zeros(n)
+    x, y = get('rec_x'), get('rec_y')
+    oid, ln, rv = get('obn_id'), get('linenum'), get('rcv')
+    ff, ch = get('ffid'), get('chan')
+    ids = []
+    for i in range(n):
+        if oid[i] > 0:
+            # the id is stored as a number: rebuild its leading zeros
+            # from line/receiver (OBN 9 digits LLLL0NNNN, PRM 8 digits
+            # LLLLNNNN), else 9 digits
+            rid = '%09d' % oid[i]
+            if ln[i] > 0 and rv[i] > 0:
+                for fmt in ('%04d%04d', '%04d0%04d'):
+                    if int(fmt % (ln[i], rv[i])) == int(oid[i]):
+                        rid = fmt % (ln[i], rv[i])
+                        break
+            ids.append(rid)
+        elif ln[i] > 0 and rv[i] > 0:
+            ids.append('%04d0%04d' % (ln[i], rv[i]))
+        elif m and n == 1:
+            ids.append('%04d0%04d' % (int(m.group(1)), int(m.group(2))))
+        elif ml and rv[i] > 0:
+            ids.append('%04d0%04d' % (int(ml.group(1)), rv[i]))
+        elif ff[i] > 0 and ch[i] > 0:
+            ids.append('%04d0%04d' % (ff[i], ch[i]))
+        else:
+            ids.append('%04d0%04d' % (0, first + i + 1))
+    wd, el = get('rec_wdep'), get('rec_elev')
+    z = np.where(wd != 0, np.abs(wd), np.where(el != 0, np.abs(el), np.nan))
+    nox = (x == 0) & (y == 0)
+    return ids, np.where(nox, np.nan, x), np.where(nox, np.nan, y), z
+
+
+# start time of each trace: (year, julian day, hour, min, sec) headers under
+# any of these names, else time_samp1 (+ time_samp1_us), seconds since 1970
+_TIME_NAMES = (('ano', 'year', 'time_year', 'yr'),
+               ('dia', 'dia_juliano', 'julian_day', 'jday', 'day', 'time_day'),
+               ('hora', 'hour', 'time_hour', 'hr'),
+               ('min', 'minute', 'time_min'),
+               ('seg', 'sec', 'second', 'time_sec'))
+
+
+def traceStartTimes(h):
+    """ (t0 seconds since 1970 per trace, source) from the headers `h` of a
+    .cseis, or (None, reason) when they carry no time. source names the
+    headers used, e.g. 'ano dia hora min seg' or 'time_samp1'. """
+    found = []
+    for names in _TIME_NAMES:
+        k = next((k for k in names if k in h), None)
+        if k is None:
+            break
+        found.append(k)
+    if len(found) == 5:
+        yr, jd, hr, mi, se = (np.asarray(h[k], dtype=float) for k in found)
+        if np.all(yr > 0) and np.all(jd > 0):
+            days = np.array([(np.datetime64('%04d-01-01' % int(a)) -
+                              np.datetime64('1970-01-01')).astype(int)
+                             for a in yr], dtype=float)
+            t0 = (days + jd - 1) * 86400.0 + hr * 3600.0 + mi * 60.0 + se
+            return t0, ' '.join(found)
+    if 'time_samp1' in h:
+        t0 = np.asarray(h['time_samp1'], dtype=float)
+        if 'time_samp1_us' in h:
+            t0 = t0 + np.asarray(h['time_samp1_us'], dtype=float) * 1e-6
+        if np.any(t0 != 0):
+            return t0, 'time_samp1'
+    if len(found) == 5:
+        return None, "cabecalhos %s com ano/dia zerados" % ' '.join(found)
+    return None, ("sem cabecalho de tempo (ano dia hora min seg ou "
+                  "time_samp1 preenchido)")
+
+
+def timeAlignment(h, fs):
+    """ dict(t0 (or None), source, aligned (bool or None), spread [s],
+    dt0 [s] of each trace from the earliest) -- aligned when every trace
+    starts within half a sample of the others. """
+    t0, src = traceStartTimes(h)
+    if t0 is None:
+        return dict(t0=None, source=src, aligned=None, spread=None, dt0=None)
+    dt0 = t0 - t0.min()
+    spread = float(dt0.max()) if len(dt0) else 0.0
+    return dict(t0=t0, source=src, aligned=spread <= 0.5 / fs,
+                spread=spread, dt0=dt0)
 
 
 def loadNoise(paths):
@@ -1091,37 +1189,10 @@ def loadNoise(paths):
             tr = tr.reshape(1, -1)                 # records of one OBN
             h = {k: v[:1] for k, v in h.items()}
             n = 1
-
-        def get(k):
-            return h[k].astype(float) if k in h else np.zeros(n)
-        x, y = get('rec_x'), get('rec_y')
-        oid, ln, rv = get('obn_id'), get('linenum'), get('rcv')
-        ff, ch = get('ffid'), get('chan')
-        for i in range(n):
-            if oid[i] > 0:
-                # the id is stored as a number: rebuild its leading zeros
-                # from line/receiver (OBN 9 digits LLLL0NNNN, PRM 8 digits
-                # LLLLNNNN), else 9 digits
-                rid = '%09d' % oid[i]
-                if ln[i] > 0 and rv[i] > 0:
-                    for fmt in ('%04d%04d', '%04d0%04d'):
-                        if int(fmt % (ln[i], rv[i])) == int(oid[i]):
-                            rid = fmt % (ln[i], rv[i])
-                            break
-                ids.append(rid)
-            elif ln[i] > 0 and rv[i] > 0:
-                ids.append('%04d0%04d' % (ln[i], rv[i]))
-            elif m and n == 1:
-                ids.append('%04d0%04d' % (int(m.group(1)), int(m.group(2))))
-            elif ff[i] > 0 and ch[i] > 0:
-                ids.append('%04d0%04d' % (ff[i], ch[i]))
-            else:
-                ids.append('%04d0%04d' % (0, len(ids) + 1))
-        wd, el = get('rec_wdep'), get('rec_elev')
-        z = np.where(wd != 0, np.abs(wd), np.where(el != 0, np.abs(el), np.nan))
-        nox = (x == 0) & (y == 0)
-        xs.append(np.where(nox, np.nan, x))
-        ys.append(np.where(nox, np.nan, y))
+        tid, x, y, z = traceIds(h, p, n, len(ids))
+        ids.extend(tid)
+        xs.append(x)
+        ys.append(y)
         zs.append(z)
         traces.append(tr)
         if len(paths) == 1 and os.path.isfile(_sidecar(p)):

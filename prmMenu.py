@@ -188,12 +188,11 @@ NOISE_DEFAULTS = dict(kind='drilling', x=None, y=None, depth=10.0, f0=8.0,
                       c=1500.0, snr=0.0, ghost=True, last_file='',
                       dir_fmin=None, dir_fmax=None, dir_c=None, seg_len=20.0,
                       whiten=True, k=8, dmax=None, dir_src_depth=10.0,
-                      seaview='', plot_kind='traces', plot_line=None,
-                      plot_master=None, plot_maxlag=None,
+                      seaview='', plot_line=None, plot_fmin=None, plot_fmax=None,
                       receivers='obn_receivers', beam_nfreq=16,
                       beam_mode='strong', beam_phase=True, beam_margin=None,
                       beam_cell=None,
-                      file_kind=None,
+                      file_kind=None, data_file='',
                       vsg_masters='line', vsg_line=None, vsg_step=1,
                       vsg_rcv='line', vsg_radius=5000.0, vsg_sym=False,
                       vsg_maxlag=None,
@@ -211,7 +210,12 @@ FONTE_DIR = 'FONTE'
 NOISE_FILE_KINDS = (('drilling', 'Broca'), ('ship', 'Navio'),
                     ('broadband', 'Banda larga'), ('tonal', 'Tonal'),
                     ('microseism', 'Microssismo'),
+                    ('data', 'Dados gravados (DATA)'),
                     ('other', 'Outros / dados reais (sem .json)'))
+# Load Data: recorded .cseis (long records, one trace per receiver) in
+# <Work Directory>/DATA; also listed as 'Dados gravados' in the noise dialogs
+DATA_DIR = 'DATA'
+DATA_NEAR_M = 50.0     # a trace and a layer receiver closer than this = same
 # Beamforming do ruido: rasters in NOISE/BeamForming
 BEAM_DIR = 'BeamForming'
 NOISE_BEAM_MAX_CELLS = 250000
@@ -275,6 +279,31 @@ degrade), opacidade e tamanho da celula (mudar a celula recalcula a
 batimetria). Nas curvas abre o dialogo de curvas acima. As escolhas ficam
 guardadas por camada de origem. O Info sobre o raster mostra o valor
 interpolado.</p>
+<h3>Load Data (dado gravado)</h3>
+<p><b>Load Data &gt; Carregar dado</b> (Ctrl+D, ou o botao <b>D</b> azul na
+barra) -- escolhe um <code>.cseis</code> da pasta <code>DATA</code> da Work
+Directory (ex.: <code>DATA/L1281.cseis</code>), um traco por receptor, que
+pode ser de longa duracao: so os cabecalhos sao lidos (as amostras ficam no
+disco). Ao ler:</p>
+<ul>
+<li><b>alinhamento do tempo</b> -- compara o inicio de cada traco pelos
+cabecalhos <code>ano dia hora min seg</code> (tambem aceitos
+<code>year/julian_day/hour/min/sec</code>) ou, sem eles,
+<code>time_samp1</code> (+ <code>time_samp1_us</code>). Alinhados = todos
+comecam dentro de meia amostra; se nao, lista os tracos atrasados e o
+atraso. Sem cabecalho de tempo o aviso diz que nao foi possivel checar;</li>
+<li><b>camada no mapa</b> (<i>Dado &lt;arquivo&gt;</i>) com os receptores do
+arquivo: coordenadas de <code>rec_x/rec_y</code> ou, se faltarem, das camadas
+OBN/PRM receivers (mesma linha + node). Info: id, linha, receptor, traco,
+profundidade, inicio e atraso. A linha vem de <code>linenum</code> ou do
+nome do arquivo (<code>L&lt;linha&gt;</code>) e o node de <code>rcv</code>.</li>
+</ul>
+<p>O arquivo passa a ser o atual de <b>Plotar ruido</b> (botao na mensagem
+final, ou <b>Load Data &gt; Plotar dado / ruido</b>) e dos outros dialogos de
+ruido (direcao, beamforming, VSG): em <b>Tipo de ruido</b> escolha <b>Dados
+gravados (DATA)</b>. Esses dialogos leem as amostras inteiras na memoria --
+num arquivo muito longo isso pode demorar. Os arquivos de DATA nunca
+aparecem em <i>Apagar ruidos e derivados</i>.</p>
 <h3>Modelagem de Ruido</h3>
 <p>Simula uma fonte de ruido continua na lamina d'agua (sonda de perfuracao,
 navio, bomba...) gravada por todos os OBNs e estima de onde ela vem pela
@@ -295,8 +324,8 @@ posicao estimada no mapa;</li>
 <li><b>Computation &gt; Beamforming do ruido</b> -- mapa de potencia das
 posicoes possiveis da fonte (mais resolucao, separa fontes; cuidado com
 aliasing e tempo de calculo);</li>
-<li><b>Plotar ruido</b> (icone na barra) -- tracos e correlacoes no SeaView e
-o grafico de QC da assimetria.</li>
+<li><b>Plotar ruido</b> (icone na barra) -- os tracos no SeaView; a
+correlacao entre receptores e feita no <b>VSG</b>.</li>
 </ol>
 <p>Ruido ambiente do swell (microssismo, sem fonte pontual):
 <b>Modelagem de Ruido &gt; Gerar microssismo</b> (ver abaixo).</p>
@@ -313,9 +342,7 @@ varios .cseis). Pastas: <code>NOISE/FONTE</code> (fonte pontual),
 <code>NOISE/BeamForming</code> e <code>NOISE/PLOT</code>.</p>
 <p><b>Linha no mapa</b> (Plotar ruido e VSG): ao escolher a linha, os seus
 receptores aparecem no mapa (camada <b>Linha N -- k OBNs/PRMs</b>, circulos
-magenta; o Info mostra id, linha, receptor e profundidade). No Plotar ruido,
-nos modos de correlacao e QC, o <b>receptor mestre</b> aparece como estrela
-amarela; no VSG (fontes virtuais de uma linha), as <b>fontes virtuais</b>
+magenta; o Info mostra id, linha, receptor e profundidade). No VSG (fontes virtuais de uma linha), as <b>fontes virtuais</b>
 aparecem como estrelas verdes (uma a cada N). Com <b>Todas</b> as linhas a
 camada sai do mapa.</p>
 
@@ -348,7 +375,8 @@ Os tracos (hidrofone, pressao) vao para
 <code>.json</code> de mesmo nome guardando os parametros da modelagem
 (tipo, fonte, banda, c...), e a fonte aparece no mapa (estrela vermelha).
 Cabecalhos de cada traco: <code>ffid</code>/<code>linenum</code> = linha,
-<code>chan</code>/<code>rcv</code> = OBN, <code>obn_id</code> = id do OBN,
+<code>rcv</code> = OBN, <code>chan</code> = 1 (uma componente; o plugin
+Interferometria do SeaView pareia por <code>chan</code>), <code>obn_id</code> = id do OBN,
 <code>rec_x</code>/<code>rec_y</code>/<code>rec_wdep</code> = posicao e
 profundidade do OBN, <code>sou_x</code>/<code>sou_y</code>/<code>sou_z</code>
 = posicao e profundidade da fonte, <code>offset</code> = distancia
@@ -425,7 +453,7 @@ arquivo por linha de fontes virtuais; <code>_sim</code> se simetrizado) e
 linha, 4 ultimos = receptor; identifica o VSG, para ordenar/selecionar no
 SeaView), <code>ffid</code>/<code>source</code> = receptor da fonte virtual,
 <code>sou_line</code> = sua linha, <code>sou_x/sou_y</code> = sua posicao,
-<code>chan</code>/<code>rcv</code>/<code>linenum</code> = receptor,
+<code>rcv</code>/<code>linenum</code> = receptor, <code>chan</code> = 1,
 <code>offset</code>, <code>azim</code>, <code>delay_time</code> = atraso do
 primeiro sample (ms, negativo).</p>
 <h4>Plotar VSG e dispersao D(f, c)</h4>
@@ -791,7 +819,9 @@ arquivo com um traco por OBN, ou <b>varios arquivos</b> (selecione todos no
 dialogo, ex. um por OBN). O OBN de cada traco vem do cabecalho
 <code>obn_id</code>, senao de <code>linenum</code>/<code>rcv</code>, senao do
 nome do arquivo (<code>L&lt;linha&gt;N&lt;obn&gt;</code>, como
-<code>comp1_L1191N2397.cseis</code>), senao de <code>ffid</code>/
+<code>comp1_L1191N2397.cseis</code>), senao da linha do nome
+(<code>L&lt;linha&gt;</code>, como <code>L1281.cseis</code>) com o
+<code>rcv</code>, senao de <code>ffid</code>/
 <code>chan</code>. Um arquivo <code>L...N...</code> com varios tracos no
 mesmo lugar e tratado como registros seguidos do mesmo OBN (emendados no
 tempo). Se o arquivo nao tiver coordenadas (<code>rec_x</code>/
@@ -815,30 +845,14 @@ nao ha lixeira). <b>Manter o ruido</b> apaga so os derivados. A ultima linha
 (<i>orfaos</i>) junta VSGs e plots cujo ruido ja nao existe. Os mapas de
 beamforming (<code>NOISE/BeamForming</code>) nao entram.</p>
 
-<h4>Plotar ruido (SeaView) e QC</h4>
-<p><b>Plotar ruido</b> (icone na barra, Ctrl+R, ou Modelagem de Ruido &gt;
-Plotar ruido...) -- a partir do(s) arquivo(s) de ruido:</p>
-<ul>
-<li><b>Ruido por linha de receptor</b> -- grava os tracos da linha escolhida
-(ou de todas, ordenadas por linha/OBN) num <code>.cseis</code> e abre no
-<b>SeaView</b> (mesmos cabecalhos do arquivo da modelagem);</li>
-<li><b>Correlacao do OBN mestre com a linha</b> -- grava a correlacao cruzada
-do OBN mestre com cada OBN da linha (traco normalizado, atraso de -T a +T: o
-atraso zero fica no meio do traco, <code>delay_time</code> = -T ms;
-<code>offset</code> = distancia ao mestre, negativa para OBNs de numero
-menor; <code>source</code> = OBN mestre). A energia de um lado ou do outro
-do zero mostra a assimetria ao longo da linha; o traco do mestre e a
-autocorrelacao (simetrica); a assimetria de cada OBN fica no cabecalho
-<code>asym</code>;</li>
-<li><b>QC</b> -- grafico de demonstracao: (1) a autocorrelacao do mestre,
-simetrica; (2) as correlacoes com os vizinhos, lado causal em vermelho e
-nao causal em azul, com a janela da assimetria pontilhada e o azimute e a
-assimetria de cada par; (3) a assimetria x azimute do par (vizinho -&gt;
-mestre) com o ajuste em cosseno: o maximo e a direcao do ruido nesse OBN (e,
-se houver, a direcao da fonte modelada e o erro). A barra da janela tem zoom
-e salvar PNG. Com a fonte muito perto do mestre (dentro da vizinhanca) a
-assimetria foge do cosseno e o ajuste piora.</li>
-</ul>
+<h4>Plotar ruido (SeaView)</h4>
+<p><b>Plotar ruido</b> (icone na barra, Ctrl+R, Modelagem de Ruido &gt;
+Plotar ruido... ou Load Data &gt; Plotar dado / ruido) -- so plota: grava os
+tracos da linha escolhida (ou de todas, ordenadas por linha/OBN) num
+<code>.cseis</code> e abre no <b>SeaView</b>, com os cabecalhos linha,
+receptor, coordenadas e profundidade. <b>Filtro passa-banda</b> opcional: com
+fmin e fmax em zero os tracos saem como estao no arquivo. A correlacao entre
+receptores (fonte virtual) e feita no <b>VSG</b>.</p>
 <p>Os arquivos dos plots vao para <code>NOISE/PLOT</code>. O
 <code>seaview.sh</code> e procurado no PATH; se nao estiver, o app pergunta
 onde esta uma vez (muda em <b>Preferences &gt; Caminho do
@@ -1103,6 +1117,17 @@ class MainWindow(QMainWindow):
                     lambda _=False, k=key, f=fmt: self.loadLayer(k, f))
                 menu.addAction(act)
 
+        # Load Data: recorded .cseis of <Work Directory>/DATA
+        dataMenu = menubar.addMenu('Load Data')
+        self._addMenuAction(dataMenu, 'Carregar dado (.cseis de DATA)...',
+            lambda _=False: self.loadData(), shortcut='Ctrl+D',
+            tip='Dado gravado (.cseis, pode ser longo): checa se os tracos '
+                'comecam no mesmo tempo e mostra os receptores no mapa')
+        self._addMenuAction(dataMenu, 'Plotar dado / ruido (SeaView)...',
+            lambda _=False: self.plotNoise(),
+            tip='O mesmo Plotar ruido: o dado carregado aparece em Tipo de '
+                'ruido > Dados gravados (DATA)')
+
         # Computation
         compMenu = menubar.addMenu('Computation')
         for src in BATHY_SOURCES:
@@ -1162,10 +1187,10 @@ class MainWindow(QMainWindow):
             tip='Um VSG ja calculado, escolhido clicando no mapa o receptor '
                 'de referencia, com a imagem de dispersao opcional')
         self._addMenuAction(noiseMenu,
-            'Plotar ruido por linha (SeaView) / QC da assimetria...',
+            'Plotar ruido por linha (SeaView)...',
             lambda _=False: self.plotNoise(),
-            tip='Tracos por linha de receptor e correlacao do OBN mestre em .cseis '
-                '(SeaView); grafico de QC da assimetria')
+            tip='Tracos por linha de receptor em .cseis, com filtro passa-banda opcional '
+                '(SeaView); correlacao = VSG')
         noiseMenu.addSeparator()
         self._addMenuAction(noiseMenu,
             'Apagar ruidos e derivados (VSG, PLOT)...',
@@ -1294,6 +1319,14 @@ class MainWindow(QMainWindow):
         self.toolbar.widgetForAction(self.actionReceivers).setPopupMode(
             QToolButton.InstantPopup)
 
+        self.actionData = QAction(self._letterIcon('D', '#0050c8'),
+                                  'Load Data', self)
+        self.actionData.setStatusTip(
+            'Load Data: dado gravado (.cseis da pasta DATA) -- checa o '
+            'alinhamento do tempo dos tracos e mostra os receptores no mapa')
+        self.actionData.triggered.connect(lambda: self.loadData())
+        self.toolbar.addAction(self.actionData)
+
         # Batimetria / Curvas de nivel (icons from nodesqc)
         self.toolbar.addSeparator()
         self.actionBathy = self._addToolAction(
@@ -1306,8 +1339,8 @@ class MainWindow(QMainWindow):
             'raster de batimetria', slot=self.contoursToolbar)
         self.actionPlotNoise = self._addToolAction(
             "gather.png", 'Plotar ruido', "Ctrl+R",
-            'Plotar ruido: tracos por linha de receptor e correlacao do OBN '
-            'mestre (SeaView), QC da assimetria da correlacao',
+            'Plotar ruido: tracos por linha de receptor no SeaView (filtro '
+            'passa-banda opcional); correlacao = VSG',
             slot=lambda: self.plotNoise())
         self.actionVSG = QAction(self._letterIcon('VSG', '#007a3d'),
                                  'VSGs por interferometria', self)
@@ -2450,13 +2483,15 @@ class MainWindow(QMainWindow):
         and old ones loose in NOISE): [dict(path, kind, time, label)],
         newest first. kind from the .json beside the file ('other' if there
         is none); read once per file (cached by modification time). """
-        base = os.path.join(self.output_dir or self.input_dir or APP_DIR, NOISE_DIR)
+        wd = self.output_dir or self.input_dir or APP_DIR
+        base = os.path.join(wd, NOISE_DIR)
+        data_dir = os.path.join(wd, DATA_DIR)
         cache = getattr(self, '_noiseCatCache', None)
         if cache is None:
             cache = self._noiseCatCache = {}
         out = []
         for d in (os.path.join(base, FONTE_DIR), os.path.join(base, MICRO_DIR),
-                  base):
+                  base, data_dir):
             try:
                 names = os.listdir(d)
             except OSError:
@@ -2471,11 +2506,34 @@ class MainWindow(QMainWindow):
                     continue
                 hit = cache.get(path)
                 if hit is None or hit['mtime'] != mtime:
-                    hit = dict(self._noiseFileInfo(path), path=path, mtime=mtime)
+                    if d == data_dir:
+                        hit = dict(self._dataFileInfo(path), path=path,
+                                   mtime=mtime)
+                    else:
+                        hit = dict(self._noiseFileInfo(path), path=path,
+                                   mtime=mtime)
                     cache[path] = hit
                 out.append(hit)
         out.sort(key=lambda e: -e['time'])
         return out
+
+    @staticmethod
+    def _dataFileInfo(path):
+        """ kind 'data', time and label of a recorded file in DATA --
+        e.g. '13/12 14:22   DADO   L1281.cseis: 23 tracos, 24000 s a 10 Hz'
+        (headers only). """
+        t = os.path.getmtime(path)
+        txt = os.path.basename(path)
+        if path.lower().endswith('.cseis'):
+            try:
+                tr, fs, _ = noise.readCseis(path, mmap=True)
+                txt += ": %d tracos, %.0f s a %g Hz" % (
+                    tr.shape[0], tr.shape[1] / fs, fs)
+            except Exception:
+                pass
+        label = "%s   DADO   %s" % (
+            datetime.datetime.fromtimestamp(t).strftime('%d/%m %H:%M'), txt)
+        return dict(kind='data', time=t, label=label)
 
     @staticmethod
     def _noiseFileInfo(path):
@@ -2603,6 +2661,8 @@ class MainWindow(QMainWindow):
         kinds = dict(NOISE_FILE_KINDS)
         entries = []
         for e in cat:
+            if e['kind'] == 'data':
+                continue            # recorded data (DATA) is never deleted here
             entries.append(dict(label="%s   [%s]   %s" % (
                 os.path.basename(e['path']), kinds.get(e['kind'], e['kind']),
                 e['label']), groups=self._noiseDerived(e['path'])))
@@ -2778,6 +2838,171 @@ class MainWindow(QMainWindow):
         file_box.currentIndexChanged.connect(on_file)
         return kind_box, file_box
 
+    # ---- Load Data: recorded .cseis of DATA ---------------------------------
+    def _dataDir(self):
+        return os.path.join(self.output_dir or self.input_dir or APP_DIR, DATA_DIR)
+
+    def _nearestReceivers(self, x, y):
+        """ Nearest receiver of the loaded OBN/PRM receivers layers to each
+        (x, y): (ids list, distances, depths); '' / inf / NaN where there
+        is none. """
+        n = len(x)
+        rid, rx, ry, rz = [], [], [], []
+        for key in NOISE_RECEIVERS:
+            if key in self.layers:
+                a, b, c, d = self._receiverArrays(key)
+                rid += a
+                rx += b
+                ry += c
+                rz += d
+        dist = np.full(n, np.inf)
+        depth = np.full(n, np.nan)
+        out = [''] * n
+        if rid:
+            rx, ry, rz = (np.asarray(v, dtype=float) for v in (rx, ry, rz))
+            for i in range(n):
+                if np.isnan(x[i]) or np.isnan(y[i]):
+                    continue
+                d2 = (rx - x[i]) ** 2 + (ry - y[i]) ** 2
+                j = int(np.argmin(d2))
+                dist[i], depth[i], out[i] = math.sqrt(d2[j]), rz[j], rid[j]
+        return out, dist, depth
+
+    def loadData(self):
+        """ Load Data > Carregar dado: a recorded .cseis (long records, one
+        trace per receiver) chosen in <Work Directory>/DATA. Reads only the
+        headers (the samples stay on disk): checks that the traces start
+        at the same time (ano dia hora min seg, or time_samp1) and adds the
+        layer 'data_line' with the receivers of the file. The file becomes
+        the current one of Plotar ruido (and of the other noise dialogs:
+        Tipo de ruido 'Dados gravados'). """
+        title = 'Load Data'
+        ddir = self._dataDir()
+        last = self.noiseSettings.get('data_file') or ''
+        start = last if os.path.isfile(last) else (
+            ddir if os.path.isdir(ddir) else (self.output_dir or self.input_dir))
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Dado gravado (.cseis da pasta %s)' % DATA_DIR, start,
+            "SeaSeis (*.cseis);;Todos os arquivos (*)",
+            options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+        try:
+            tr, fs, h = noise.readCseis(path, mmap=True)
+        except Exception as e:
+            QMessageBox.warning(self, title, "Nao foi possivel ler %s:\n%s"
+                                % (os.path.basename(path), e))
+            return
+        n, ns = tr.shape
+        if n == 0:
+            QMessageBox.warning(self, title, "%s nao tem tracos."
+                                % os.path.basename(path))
+            return
+        ids, x, y, z = noise.traceIds(h, path, n)
+        x, y, z = self._fillFromReceivers(ids, x, y, z)
+        lines, obns = noise.lineObn(ids)
+        near_id, near_d, near_z = self._nearestReceivers(x, y)
+        fill = np.isnan(z) & (near_d <= DATA_NEAR_M)
+        z[fill] = near_z[fill]
+        al = noise.timeAlignment(h, fs)
+        trcno = (np.asarray(h['trcno'], dtype=int) if 'trcno' in h
+                 else np.arange(1, n + 1))
+
+        def when(t):
+            dt = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=float(t))
+            return dt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+
+        # the map layer: one point per trace with coordinates
+        ok = np.flatnonzero(~(np.isnan(x) | np.isnan(y)))
+        name = os.path.basename(path)
+        if len(ok):
+            lay = self._memLayer('Point', [
+                ('id', QVariant.String), ('linha', QVariant.Int),
+                ('receptor', QVariant.Int), ('traco', QVariant.Int),
+                ('profundidade', QVariant.Double), ('inicio', QVariant.String),
+                ('atraso_s', QVariant.Double), ('receptor_camada', QVariant.String),
+                ('dist_camada_m', QVariant.Double)])
+            feats = []
+            for i in ok:
+                f = QgsFeature(lay.fields())
+                f.setGeometry(QgsGeometry.fromPointXY(
+                    QgsPointXY(float(x[i]), float(y[i]))))
+                f.setAttributes([
+                    str(ids[i]), int(lines[i]), int(obns[i]), int(trcno[i]),
+                    None if np.isnan(z[i]) else float(z[i]),
+                    when(al['t0'][i]) if al['t0'] is not None else None,
+                    float(al['dt0'][i]) if al['dt0'] is not None else None,
+                    near_id[i] if near_d[i] <= DATA_NEAR_M else None,
+                    float(near_d[i]) if near_d[i] <= DATA_NEAR_M else None])
+                feats.append(f)
+            lay.dataProvider().addFeatures(feats)
+            lay.updateExtents()
+            lns = sorted(set(lines[ok].tolist()))
+            ltxt = ('linha %d' % lns[0] if len(lns) == 1
+                    else '%d linhas' % len(lns))
+            self._addGeneratedLayer(
+                'data_line', 'Dado %s -- %s, %d receptores' % (name, ltxt, len(ok)),
+                lay, path, 'point',
+                style=dict(color=QColor('#0050c8'), size=3.5, shape='square'))
+            self.refreshCanvas()
+
+        # Plotar ruido (and the other noise dialogs) start on this file
+        cfg = self.noiseSettings
+        cfg.update(data_file=path, last_file=path, file_kind='data')
+        self._noiseCatCache = None
+
+        # report
+        dur = ns / fs
+        msg = ["<b>%s</b>: %d tracos, %d amostras a %g Hz (%.0f s = %.2f h)."
+               % (name, n, ns, fs, dur, dur / 3600.0)]
+        if al['aligned'] is None:
+            msg.append("<font color='#b00000'><b>Tempo nao verificado</b>: %s.</font>"
+                       % al['source'])
+        elif al['aligned']:
+            msg.append("<font color='#007a3d'><b>Tracos alinhados</b></font>: "
+                       "todos comecam em %s (cabecalhos %s)."
+                       % (when(al['t0'].min()), al['source']))
+        else:
+            late = np.argsort(-al['dt0'])
+            late = [i for i in late if al['dt0'][i] > 0.5 / fs]
+            rows = "".join(
+                "<tr><td>%d</td><td>%s</td><td>%s</td><td align='right'>%+.3f s"
+                "</td></tr>" % (trcno[i], ids[i], when(al['t0'][i]), al['dt0'][i])
+                for i in late[:15])
+            msg.append("<font color='#b00000'><b>Tracos NAO alinhados</b></font> "
+                       "(cabecalhos %s): inicio mais cedo %s; %d traco(s) "
+                       "comecam depois, ate %.3f s (meia amostra = %.3g s). "
+                       "A correlacao entre eles fica deslocada desses atrasos."
+                       % (al['source'], when(al['t0'].min()), len(late),
+                          al['spread'], 0.5 / fs))
+            msg.append("<table cellspacing=6><tr><th>traco</th><th>id</th>"
+                       "<th>inicio</th><th>atraso</th></tr>%s</table>%s"
+                       % (rows, "..." if len(late) > 15 else ""))
+        nox = n - len(ok)
+        if nox:
+            msg.append("<font color='#b00000'>%d traco(s) sem coordenadas: o arquivo "
+                       "nao tem rec_x/rec_y e o receptor (linha + node) nao foi "
+                       "achado nas camadas OBN/PRM receivers.</font>" % nox)
+        if len(ok):
+            nn = int((near_d[ok] <= DATA_NEAR_M).sum())
+            if nn:
+                msg.append("%d de %d receptor(es) achados nas camadas OBN/PRM "
+                           "receivers a menos de %g m (Info: receptor_camada, "
+                           "dist_camada_m; profundidade de la quando o arquivo "
+                           "nao tem)." % (nn, len(ok), DATA_NEAR_M))
+            msg.append("Camada <b>%s</b> no mapa (Info: id, linha, receptor, traco, "
+                       "inicio, atraso)." % self.dynDefs['data_line']['title'])
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Information if al['aligned'] else QMessageBox.Warning)
+        box.setTextFormat(Qt.RichText)
+        box.setText("<br><br>".join(msg))
+        plot_btn = box.addButton("Plotar ruido...", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Close)
+        box.exec_()
+        if box.clickedButton() is plot_btn:
+            self.plotNoise()
+
     def _loadNoiseData(self, text):
         """ noise.loadNoise + receiver X/Y/depth missing in the file taken
         from the receivers layers (same id: line + node) -- first the one
@@ -2786,18 +3011,33 @@ class MainWindow(QMainWindow):
         if len(paths) > 1 and any(p.lower().endswith('.npz') for p in paths):
             raise ValueError("so um .npz por vez (varios arquivos: so .cseis)")
         data = noise.loadNoise(paths)
-        x, y, z = (np.asarray(data[k], dtype=float) for k in ('x', 'y', 'z'))
+        x, y, z = self._fillFromReceivers(data['ids'], data['x'], data['y'],
+                                          data['z'], data['meta'].get('receivers'))
+        bad = np.isnan(x) | np.isnan(y)
+        if bad.any():
+            raise ValueError(
+                "%d traco(s) sem coordenadas (ex.: %s) -- o arquivo nao tem rec_x/"
+                "rec_y e o node nao foi achado nas camadas OBN/PRM receivers (carregue-a)."
+                % (int(bad.sum()), data['ids'][int(np.flatnonzero(bad)[0])]))
+        z[np.isnan(z)] = 0.0
+        data.update(x=x, y=y, z=z)
+        return data
+
+    def _fillFromReceivers(self, ids, x, y, z, first=None):
+        """ Copies of x, y, z (depth) with the NaNs taken from the loaded
+        receivers layers (same line + node): first the layer `first`, then
+        OBN, then PRM. """
+        x, y, z = (np.array(v, dtype=float) for v in (x, y, z))
         miss = np.isnan(x) | np.isnan(y) | np.isnan(z)
-        first = data['meta'].get('receivers')
         order = sorted(NOISE_RECEIVERS, key=lambda k: k != first)
-        lines, obns = noise.lineObn(data['ids'])
+        lines, obns = noise.lineObn(ids)
         for key in order:
             if not miss.any():
                 break
             if key not in self.layers:
                 continue
-            ids, rx, ry, rz = self._receiverArrays(key)
-            ln2, ob2 = noise.lineObn(ids)
+            rids, rx, ry, rz = self._receiverArrays(key)
+            ln2, ob2 = noise.lineObn(rids)
             where = {(a, b): i for i, (a, b) in enumerate(zip(ln2, ob2))}
             for i in np.flatnonzero(miss):
                 j = where.get((lines[i], obns[i]))
@@ -2808,15 +3048,7 @@ class MainWindow(QMainWindow):
                 if np.isnan(z[i]):
                     z[i] = rz[j]
             miss = np.isnan(x) | np.isnan(y) | np.isnan(z)
-        bad = np.isnan(x) | np.isnan(y)
-        if bad.any():
-            raise ValueError(
-                "%d traco(s) sem coordenadas (ex.: %s) -- o arquivo nao tem rec_x/"
-                "rec_y e o node nao foi achado nas camadas OBN/PRM receivers (carregue-a)."
-                % (int(bad.sum()), data['ids'][int(np.flatnonzero(bad)[0])]))
-        z[np.isnan(z)] = 0.0
-        data.update(x=x, y=y, z=z)
-        return data
+        return x, y, z
 
     def _receiverArrays(self, key):
         """ (ids, x, y, depth) of the receivers of layer `key` (OBN or PRM
@@ -3779,8 +4011,8 @@ class MainWindow(QMainWindow):
                                 % (path, e))
             return
         meta = data['meta']
-        lo = cfg['dir_fmin'] or meta.get('fmin', 5.0)
-        hi = cfg['dir_fmax'] or meta.get('fmax', 80.0)
+        lo, hi = self._noiseBand(meta, data['fs'], cfg['dir_fmin'],
+                                 cfg['dir_fmax'])
         vel = cfg['dir_c'] or meta.get('c', 1500.0)
 
         progress = QProgressDialog("Correlacionando os pares de OBNs...",
@@ -4218,7 +4450,7 @@ class MainWindow(QMainWindow):
             self._showNoiseSource(src, path, data['meta'].get('kind', ''))
 
     # ------------------------------------------------------------------
-    # Modelagem de Ruido > Plotar ruido / QC da assimetria (toolbar)
+    # Modelagem de Ruido > Plotar ruido (toolbar): SeaView
     # ------------------------------------------------------------------
     def _seaviewExecutable(self, ask=False):
         """ seaview.sh (OpenSeaSeis): the saved one (Preferences > Caminho
@@ -4267,19 +4499,14 @@ class MainWindow(QMainWindow):
         return False
 
     def plotNoise(self):
-        """ Toolbar/Modelagem de Ruido > Plotar ruido: from the noise file(s)
-          - the traces of one receiver line (or all) -> .cseis -> SeaView;
-          - the correlation of a master OBN with every OBN of its line
-            (virtual-source gather, lag -T..T) -> .cseis -> SeaView: the
-            causal/acausal asymmetry seen along the line;
-          - QC window (matplotlib): autocorrelation of the master
-            (symmetric) x its cross-correlations with the neighbours
-            (asymmetric) and the asymmetry vs azimuth with the fitted
-            direction. """
+        """ Toolbar/Modelagem de Ruido/Load Data > Plotar ruido: the traces
+        of one receiver line (or all) of the noise/data file(s) -> .cseis in
+        NOISE/PLOT -> SeaView, optionally band-pass filtered. No
+        correlation here: that is the VSG (interferometria). """
         title = 'Plotar ruido'
         cfg = self.noiseSettings
         dlg = QDialog(self)
-        dlg.setWindowTitle("Plotar ruido / QC da assimetria da correlacao")
+        dlg.setWindowTitle(title)
         form = QFormLayout(dlg)
         file_edit = QLineEdit(cfg.get('last_file') or '')
         browse = QPushButton("...")
@@ -4288,56 +4515,28 @@ class MainWindow(QMainWindow):
         row.addWidget(browse)
         self._noiseFileChooser(form, file_edit)
         form.addRow("Arquivo(s) escolhido(s):", row)
-
-        kinds = [('traces', "Ruido por linha de receptor (SeaView)"),
-                 ('gather', "Correlacao do OBN mestre com a linha -- assimetria "
-                            "(SeaView)"),
-                 ('qc', "QC: autocorrelacao x correlacao com os vizinhos "
-                        "(grafico)")]
-        kind_box = QComboBox()
-        for k, label in kinds:
-            kind_box.addItem(label, k)
-        kind_box.setCurrentIndex(max(0, kind_box.findData(cfg.get('plot_kind'))))
-        form.addRow("Plot:", kind_box)
         line_box = QComboBox()
         form.addRow("Linha:", line_box)
-        obn_box = QComboBox()
-        form.addRow("OBN mestre:", obn_box)
         info = QLabel("")
         info.setWordWrap(True)
         form.addRow("", info)
 
-        def spin(val, lo, hi, dec, suffix, special=None):
+        def spin(val, hi):
             sb = QDoubleSpinBox()
-            sb.setRange(lo, hi)
-            sb.setDecimals(dec)
-            sb.setSuffix(suffix)
-            if special:
-                sb.setSpecialValueText(special)
+            sb.setRange(0.0, hi)
+            sb.setDecimals(3)
+            sb.setSuffix(" Hz")
+            sb.setSpecialValueText("sem filtro")
             sb.setValue(val)
             return sb
-        fmin = spin(cfg['dir_fmin'] or 0.0, 0.0, 1000.0, 3, " Hz", "do arquivo")
-        fmax = spin(cfg['dir_fmax'] or 0.0, 0.0, 2000.0, 3, " Hz", "do arquivo")
+        fmin = spin(cfg.get('plot_fmin') or 0.0, 1000.0)
+        fmax = spin(cfg.get('plot_fmax') or 0.0, 2000.0)
         band = QHBoxLayout()
         band.addWidget(fmin)
         band.addWidget(QLabel("a"))
         band.addWidget(fmax)
-        form.addRow("Banda:", band)
-        c = spin(cfg['dir_c'] or 0.0, 0.0, NOISE_C_RANGE[1], 0, " m/s", "do arquivo")
-        form.addRow("Velocidade do som:", c)
-        seg = spin(cfg['seg_len'], 1.0, 3600.0, 0, " s")
-        form.addRow("Janela de correlacao:", seg)
-        whiten = QCheckBox("Branqueamento espectral")
-        whiten.setChecked(bool(cfg['whiten']))
-        form.addRow("", whiten)
-        maxlag = spin(cfg.get('plot_maxlag') or 0.0, 0.0, 600.0, 2, " s",
-                      "automatico (distancia/c + 0.5 s)")
-        form.addRow("Atraso maximo:", maxlag)
-        k = QSpinBox()
-        k.setRange(2, 50)
-        k.setValue(int(cfg['k']))
-        form.addRow("Vizinhos (QC):", k)
-        corr_widgets = (fmin, fmax, c, seg, whiten, maxlag)
+        form.addRow("Filtro passa-banda:", band)
+        form.addRow("", QLabel("Os dois em zero = tracos como estao no arquivo."))
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Close, dlg)
         buttons.button(QDialogButtonBox.Ok).setText("Plotar")
@@ -4345,16 +4544,7 @@ class MainWindow(QMainWindow):
         buttons.rejected.connect(dlg.reject)
         form.addRow(buttons)
 
-        state = dict(path=None, data=None, lines=None, obns=None, rec='OBN')
-
-        def set_rec_name(rec):
-            """Labels say PRM or OBN, as the receivers of the file."""
-            state['rec'] = rec
-            lbl = form.labelForField(obn_box)
-            if lbl is not None:
-                lbl.setText("%s mestre:" % rec)
-            for n_, (key_, txt_) in enumerate(kinds):
-                kind_box.setItemText(n_, txt_.replace('OBN', rec))
+        state = dict(path=None, data=None, lines=None, rec='OBN')
 
         def load():
             path = file_edit.text().strip()
@@ -4364,20 +4554,19 @@ class MainWindow(QMainWindow):
             line_box.blockSignals(True)
             line_box.clear()
             line_box.blockSignals(False)
-            obn_box.clear()
             if not self._noisePaths(path) or not all(
                     os.path.isfile(p) for p in self._noisePaths(path)):
-                info.setText("Escolha o arquivo de ruido (.cseis da Modelagem de "
-                             "Ruido > Gerar ruido, .cseis gravados ou .npz antigo).")
+                info.setText("Escolha o arquivo (.cseis de ruido modelado, de "
+                             "DATA ou .npz antigo).")
                 return False
             try:
                 data = self._loadNoiseData(path)
             except Exception as e:
                 info.setText("Nao foi possivel ler o arquivo: %s" % e)
                 return False
-            lines, obns = noise.lineObn(data['ids'])
-            state.update(data=data, lines=lines, obns=obns)
-            set_rec_name('PRM' if data['meta'].get('receivers') == 'prm_receivers'
+            lines, _ = noise.lineObn(data['ids'])
+            state.update(data=data, lines=lines,
+                         rec='PRM' if data['meta'].get('receivers') == 'prm_receivers'
                          else 'OBN')
             line_box.blockSignals(True)
             line_box.addItem("Todas (um arquivo, ordenado por linha)", None)
@@ -4388,112 +4577,62 @@ class MainWindow(QMainWindow):
             i = line_box.findData(want) if want is not None else -1
             line_box.setCurrentIndex(i if i >= 0 else min(1, line_box.count() - 1))
             line_box.blockSignals(False)
-            fill_obns()
-            meta = data['meta']
+            show_line()
             n, nt = data['traces'].shape
-            txt = "%d receptores, %.0f s a %.0f Hz" % (n, nt / data['fs'], data['fs'])
+            txt = "%d receptores, %.0f s a %g Hz (Nyquist %.3g Hz)" % (
+                n, nt / data['fs'], data['fs'], data['fs'] / 2.0)
+            meta = data['meta']
             if meta.get('fmin') is not None and meta.get('fmax') is not None:
-                txt += "; banda do arquivo %.3g-%.3g Hz (Nyquist %.3g Hz)" % (
-                    meta['fmin'], meta['fmax'], data['fs'] / 2.0)
-            if meta.get('source'):
-                txt += "; fonte modelada %s em X %.0f Y %.0f" % (
-                    meta.get('kind', ''), meta['source'][0], meta['source'][1])
+                txt += "; banda do arquivo %.3g-%.3g Hz" % (meta['fmin'], meta['fmax'])
             info.setText(txt)
             return True
 
-        def fill_obns():
-            obn_box.clear()
-            ln = line_box.currentData()
-            if state['data'] is None or ln is None:
-                show_line()                  # 'Todas': no line on the map
-                return
-            sel = np.flatnonzero(state['lines'] == ln)
-            sel = sel[np.argsort(state['obns'][sel])]
-            for i in sel:
-                obn_box.addItem("%s %d  (%s)" % (state['rec'], state['obns'][i],
-                                                 state['data']['ids'][i]), int(i))
-            want = cfg.get('plot_master')
-            j = obn_box.findData(want) if want is not None else -1
-            obn_box.setCurrentIndex(j if j >= 0 else len(sel) // 2)
-            show_line()
-
         def show_line(*_):
-            if state['data'] is None:
-                return
-            master = (obn_box.currentData()
-                      if kind_box.currentData() != 'traces' else None)
-            self._showNoiseLine(state['data'], line_box.currentData(),
-                                state['path'], state['rec'], master=master)
-
-        def update_enabled():
-            kind = kind_box.currentData()
-            obn_box.setEnabled(kind != 'traces')
-            for w in corr_widgets:
-                # the band also filters the traces plot
-                w.setEnabled(kind != 'traces' or w in (fmin, fmax))
-            k.setEnabled(kind == 'qc')
+            if state['data'] is not None:
+                self._showNoiseLine(state['data'], line_box.currentData(),
+                                    state['path'], state['rec'])
 
         def pick():
             if self._pickNoiseFiles(dlg, file_edit):
                 load()
         browse.clicked.connect(pick)
         file_edit.editingFinished.connect(load)
-        line_box.currentIndexChanged.connect(lambda _: fill_obns())
-        kind_box.currentIndexChanged.connect(lambda _: update_enabled())
-        kind_box.currentIndexChanged.connect(show_line)
-        obn_box.activated.connect(show_line)
+        line_box.currentIndexChanged.connect(show_line)
 
         def do_plot():
             if not load():
                 QMessageBox.warning(dlg, title, info.text() or "Arquivo invalido.")
                 return
-            kind = kind_box.currentData()
+            fs = state['data']['fs']
+            nyq = fs / 2.0
+            lo, hi = fmin.value(), fmax.value()
+            if lo or hi:
+                lo, hi = self._noiseBand({}, fs, lo, hi)
+                if not 0 < lo < hi <= nyq:
+                    QMessageBox.warning(dlg, title,
+                        "Filtro %.3f-%.3f Hz invalido para este arquivo: precisa "
+                        "0 < fmin < fmax <= %.3g Hz (metade da amostragem de %g Hz). "
+                        "Zere os dois para plotar sem filtro."
+                        % (lo, hi, nyq, fs))
+                    return
             ln = line_box.currentData()
-            master = obn_box.currentData()
-            if kind != 'traces' and master is None:
-                QMessageBox.warning(dlg, title, "Escolha uma linha e o %s mestre."
-                                    % state['rec'])
-                return
-            if not self._noiseCOk(dlg, title, c.value()):
-                return
-            meta_ = state['data']['meta']
-            nyq = state['data']['fs'] / 2.0
-            lo_ = fmin.value() or meta_.get('fmin', 5.0)
-            hi_ = fmax.value() or meta_.get('fmax', 80.0)
-            if not 0 < lo_ < hi_ < nyq:
-                QMessageBox.warning(dlg, title,
-                    "Banda %.3f-%.3f Hz invalida para este arquivo: precisa "
-                    "0 < fmin < fmax < %.2f Hz (metade da amostragem de "
-                    "%.1f Hz). Zere os campos para usar a banda do arquivo."
-                    % (lo_, hi_, nyq, state['data']['fs']))
-                return
-            cfg.update(last_file=state['path'], plot_kind=kind, plot_line=ln,
-                       plot_master=master, dir_fmin=fmin.value() or None,
-                       dir_fmax=fmax.value() or None, dir_c=c.value() or None,
-                       seg_len=seg.value(), whiten=whiten.isChecked(),
-                       plot_maxlag=maxlag.value() or None, k=k.value())
+            cfg.update(last_file=state['path'], plot_line=ln,
+                       plot_fmin=fmin.value() or None, plot_fmax=fmax.value() or None)
             self._saveParams()
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
-                if kind == 'traces':
-                    out = self._noiseTracesCseis(state['data'], state['path'], ln)
-                elif kind == 'gather':
-                    out = self._noiseGatherCseis(state['data'], state['path'], master)
-                else:
-                    out = None
-                    self._noiseAsymmetryQC(state['data'], state['path'], master)
+                out = self._noiseTracesCseis(state['data'], state['path'], ln,
+                                             (lo, hi) if (lo or hi) else None)
             except Exception as e:
                 QApplication.restoreOverrideCursor()
                 QMessageBox.warning(dlg, title, "Falha:\n%s" % e)
                 return
             QApplication.restoreOverrideCursor()
-            if out:
-                self._openSeaView(out)
+            self._openSeaView(out)
 
-        update_enabled()
         load()
         dlg.resize(620, dlg.sizeHint().height())
-        # non-modal: the QC windows and the map stay usable meanwhile
+        # non-modal: the map stays usable meanwhile
         dlg.setAttribute(Qt.WA_DeleteOnClose)
         old = getattr(self, '_plotNoiseDlg', None)
         if old is not None:
@@ -4632,9 +4771,8 @@ class MainWindow(QMainWindow):
             # Mero at 0.4-1 Hz), so the automatic lag uses 500 m/s
             c0 = VSG_MICRO_C if meta.get('kind') == 'microseism' else \
                 meta.get('c', 1500.0)
-            return (fmin.value() or meta.get('fmin', 5.0),
-                    fmax.value() or meta.get('fmax', 80.0),
-                    c.value() or c0)
+            return self._noiseBand(meta, state['data']['fs'], fmin.value(),
+                                   fmax.value()) + (c.value() or c0,)
 
         def plan():
             """ [(master line, [master idx], {master: receiver idx})], max
@@ -4809,7 +4947,7 @@ class MainWindow(QMainWindow):
                         else:
                             off = dist[k]
                         heads.append(dict(
-                            ffid=obns[m], linenum=lines[i], chan=obns[i],
+                            ffid=obns[m], linenum=lines[i], chan=1,
                             rcv=obns[i], obn_id=noise._idNumber(ids[i]),
                             source=obns[m], sou_line=lines[m], offset=off,
                             vsg=self._vsgId(ids[m], lines[m], obns[m]),
@@ -4846,7 +4984,7 @@ class MainWindow(QMainWindow):
         msg = ("%d fonte(s) virtual(is), %d arquivo(s) em:\n%s\n\n"
                "Banda %.3f-%.3f Hz, atraso maximo %.1f s%s.\n"
                "Cabecalhos: ffid/source = receptor da fonte virtual, sou_line = "
-               "sua linha, chan/rcv = receptor, offset, azim, delay_time."
+               "sua linha, rcv = receptor, chan = 1, offset, azim, delay_time."
                % (nsrc, len(written), out_dir, lo, hi, T,
                   ", simetrizado" if sym.isChecked() else ""))
         if QMessageBox.question(self, title, msg + "\n\nAbrir o primeiro no SeaView?",
@@ -5054,9 +5192,19 @@ class MainWindow(QMainWindow):
     def _noiseCorrParams(self, data):
         meta = data['meta']
         cfg = self.noiseSettings
-        return (cfg['dir_fmin'] or meta.get('fmin', 5.0),
-                cfg['dir_fmax'] or meta.get('fmax', 80.0),
-                cfg['dir_c'] or meta.get('c', 1500.0))
+        return self._noiseBand(meta, data['fs'], cfg['dir_fmin'],
+                               cfg['dir_fmax']) + (cfg['dir_c'] or meta.get('c', 1500.0),)
+
+    @staticmethod
+    def _noiseBand(meta, fs, lo=None, hi=None):
+        """ (fmin, fmax) [Hz]: the values typed (lo/hi, 0/None = automatic),
+        else the band of the file's .json, else automatic for the sampling:
+        5-80 Hz when it fits, otherwise up to 90% of Nyquist with fmin =
+        fmax/100 (e.g. 10 Hz recorded data -> 0.045-4.5 Hz). """
+        nyq = fs / 2.0
+        hi = hi or meta.get('fmax') or min(80.0, 0.9 * nyq)
+        lo = lo or meta.get('fmin') or (5.0 if 5.0 < hi / 2.0 else hi / 100.0)
+        return lo, hi
 
     def _plotDir(self):
         """<Work Directory>/NOISE/PLOT: the .cseis written for SeaView."""
@@ -5072,9 +5220,10 @@ class MainWindow(QMainWindow):
         base = os.path.splitext(os.path.basename(paths[0]))[0]
         return base if len(paths) == 1 else base + '_e_outros'
 
-    def _noiseTracesCseis(self, data, path, line=None):
+    def _noiseTracesCseis(self, data, path, line=None, band=None):
         """Traces of one line (None = all, sorted by line/OBN) -> .cseis for
-        SeaView: ffid/linenum = line, chan/rcv = OBN, rec_x/rec_y/rec_wdep
+        SeaView: ffid/linenum = line, rcv = OBN, chan = 1 (one component:
+        SeaView's Interferometria pairs traces by chan), rec_x/rec_y/rec_wdep
         = OBN, sou_x/sou_y/sou_z = modelled source (depth), offset =
         horizontal source-OBN distance."""
         lines, obns = noise.lineObn(data['ids'])
@@ -5084,7 +5233,7 @@ class MainWindow(QMainWindow):
         x, y, z = data['x'], data['y'], data['z']
         heads = []
         for i in sel:
-            h = dict(ffid=lines[i], linenum=lines[i], chan=obns[i], rcv=obns[i],
+            h = dict(ffid=lines[i], linenum=lines[i], chan=1, rcv=obns[i],
                      obn_id=noise._idNumber(data['ids'][i]), rec_x=x[i], rec_y=y[i],
                      rec_wdep=z[i], rec_elev=-z[i])
             if src:
@@ -5094,172 +5243,11 @@ class MainWindow(QMainWindow):
         out = os.path.join(self._plotDir(), '%s_%s.cseis' % (
             self._plotBase(path), 'todas' if line is None else 'L%04d' % line))
         tr = data['traces'][sel]
-        cfg = self.noiseSettings
-        if cfg['dir_fmin'] or cfg['dir_fmax']:          # band given: filter
-            fmin, fmax, _ = self._noiseCorrParams(data)
-            tr = np.vstack([noise._bandpass(t, data['fs'], fmin, fmax)
+        if band:                                        # (fmin, fmax): filter
+            tr = np.vstack([noise._bandpass(t, data['fs'], band[0], band[1])
                             for t in tr]).astype(np.float32)
         noise.writeCseis(out, tr, data['fs'], heads)
         return out
-
-    def _noiseGatherCseis(self, data, path, master):
-        """Correlation of the master OBN with every OBN of its line (lag
-        -T..T, each trace normalised to its peak) -> .cseis for SeaView.
-        offset = signed distance to the master along the line (negative =
-        lower OBN numbers), source = master OBN, sou_x/sou_y = master,
-        delay_time = -T ms, asym = (Ec - Ea)/(Ec + Ea); the master's own
-        trace is its autocorrelation."""
-        lines, obns = noise.lineObn(data['ids'])
-        line = lines[master]
-        sel = np.flatnonzero(lines == line)
-        sel = sel[np.argsort(obns[sel])]
-        x, y, z = data['x'], data['y'], data['z']
-        fmin, fmax, vel = self._noiseCorrParams(data)
-        dist = np.hypot(x[sel] - x[master], y[sel] - y[master])
-        T = self.noiseSettings.get('plot_maxlag') or min(float(dist.max()) / vel + 0.5, 300.0)
-        lags, cc = noise.correlate(data['traces'], master, sel, data['fs'], fmin,
-                                   fmax, self.noiseSettings['seg_len'],
-                                   self.noiseSettings['whiten'], T)
-        cc /= np.maximum(np.abs(cc).max(axis=1, keepdims=True), 1e-30)
-        asym = noise.asymmetry(lags, cc, np.hypot(dist, z[sel] - z[master]) / vel + 0.25)
-        heads = []
-        for m, i in enumerate(sel):
-            sign = -1 if obns[i] < obns[master] else 1
-            heads.append(dict(ffid=line, linenum=line, chan=obns[i], rcv=obns[i],
-                              obn_id=noise._idNumber(data['ids'][i]),
-                              source=obns[master], offset=sign * dist[m],
-                              sou_x=x[master], sou_y=y[master],
-                              rec_x=x[i], rec_y=y[i], rec_wdep=z[i], rec_elev=-z[i],
-                              delay_time=lags[0] * 1000.0, asym=asym[m]))
-        defs = noise.CSEIS_HEADERS + [
-            ('asym', 'f', 'Asymmetry (Ec-Ea)/(Ec+Ea) of the correlation with the master')]
-        out = os.path.join(self._plotDir(), '%s_corr_L%04d_N%04d.cseis'
-                           % (self._plotBase(path), line, obns[master]))
-        noise.writeCseis(out, cc, data['fs'], heads, defs)
-        return out
-
-    def _noiseAsymmetryQC(self, data, path, master):
-        """QC window: master autocorrelation (symmetric), cross-correlations
-        with the k nearest OBNs (causal red / acausal blue) and the
-        asymmetry vs azimuth with the least-squares direction."""
-        from matplotlib.figure import Figure
-        from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
-                                                       NavigationToolbar2QT)
-        cfg = self.noiseSettings
-        x, y, z = data['x'], data['y'], data['z']
-        lines, obns = noise.lineObn(data['ids'])
-        fmin, fmax, vel = self._noiseCorrParams(data)
-        d2 = np.hypot(x - x[master], y - y[master])
-        d2[master] = np.inf
-        nb = np.array(noise.sectorNeighbours(
-            np.asarray(x, float), np.asarray(y, float), master, int(cfg['k']),
-            cfg.get('dmax') or noise.autoDmax(x, y)), dtype=int)
-        if len(nb) == 0:
-            raise ValueError("o arquivo tem um OBN so")
-        d3 = np.sqrt(d2[nb] ** 2 + (z[nb] - z[master]) ** 2)
-        T = cfg.get('plot_maxlag') or min(float(d3.max()) / vel + 0.5, 300.0)
-        lags, cc = noise.correlate(data['traces'], master, [master] + list(nb),
-                                   data['fs'], fmin, fmax, cfg['seg_len'],
-                                   cfg['whiten'], T)
-        cc /= np.maximum(np.abs(cc).max(axis=1, keepdims=True), 1e-30)
-        win = np.concatenate([[0.25], d3 / vel + 0.25])
-        asym = noise.asymmetry(lags, cc, win)
-        # unit vectors neighbour -> master; a ~ d . e  (least squares)
-        e = np.column_stack([x[master] - x[nb], y[master] - y[nb]])
-        e /= np.maximum(np.linalg.norm(e, axis=1), 1e-9)[:, None]
-        theta = np.degrees(np.arctan2(e[:, 0], e[:, 1])) % 360
-        dvec = np.linalg.lstsq(e, asym[1:], rcond=None)[0]
-        phi = math.degrees(math.atan2(dvec[0], dvec[1])) % 360
-        amp = float(np.linalg.norm(dvec))
-        src = data['meta'].get('source')
-        true_az = noise.azimuthFrom((x[master], y[master]), src) if src else None
-        order = np.argsort(theta)
-        label = "L%d OBN %d" % (lines[master], obns[master])
-
-        fig = Figure(figsize=(12, 8), constrained_layout=True)
-        gs = fig.add_gridspec(2, 2, width_ratios=[1.25, 1], height_ratios=[1, 2.2])
-        ax0 = fig.add_subplot(gs[0, 0])
-        ax0.plot(lags, cc[0], color='k', lw=0.8)
-        ax0.fill_between(lags, cc[0], 0, where=lags > 0, color='#d32f2f', alpha=0.35)
-        ax0.fill_between(lags, cc[0], 0, where=lags < 0, color='#1976d2', alpha=0.35)
-        ax0.set_xlim(-min(T, 1.0), min(T, 1.0))
-        ax0.set_title("Autocorrelacao de %s -- sempre simetrica (a = %+.2f)"
-                      % (label, asym[0]), fontsize=10)
-        ax0.set_xlabel("atraso tau (s)")
-        ax0.axvline(0, color='gray', lw=0.5)
-
-        ax1 = fig.add_subplot(gs[1, 0])
-        for row, m in enumerate(order):
-            tr = cc[m + 1] * 0.45 + row
-            ax1.plot(lags, tr, color='k', lw=0.5)
-            ax1.fill_between(lags, tr, row, where=(lags > 0) & (tr > row),
-                             color='#d32f2f', alpha=0.6, lw=0)
-            ax1.fill_between(lags, tr, row, where=(lags < 0) & (tr > row),
-                             color='#1976d2', alpha=0.6, lw=0)
-            w = win[m + 1]
-            ax1.plot([-w, -w], [row - 0.4, row + 0.4], color='gray', lw=0.6, ls=':')
-            ax1.plot([w, w], [row - 0.4, row + 0.4], color='gray', lw=0.6, ls=':')
-        ax1.set_yticks(range(len(order)))
-        ax1.set_yticklabels(["L%d N%d  az %3.0f  a=%+.2f" % (
-            lines[nb[m]], obns[nb[m]], theta[m], asym[m + 1]) for m in order],
-            fontsize=8, family='monospace')
-        ax1.set_xlim(-T, T)
-        ax1.set_ylim(-0.7, len(order) - 0.3)
-        ax1.axvline(0, color='gray', lw=0.5)
-        ax1.set_xlabel("atraso tau (s)   [azul: acausal  |  vermelho: causal]")
-        ax1.set_title("Correlacao cruzada %s x vizinhos -- C(tau) = sum u_mestre(t) "
-                      "u_viz(t+tau)" % label, fontsize=10)
-
-        ax2 = fig.add_subplot(gs[1, 1])
-        tt = np.linspace(0, 360, 361)
-        ax2.axhline(0, color='gray', lw=0.5)
-        ax2.plot(tt, amp * np.cos(np.radians(tt - phi)), color='#2e7d32', lw=1.2,
-                 label="ajuste a = %.2f cos(az - %.1f)" % (amp, phi))
-        ax2.scatter(theta, asym[1:], color='k', zorder=3, s=22, label="pares")
-        ax2.axvline(phi, color='#2e7d32', ls='--', lw=1,
-                    label="direcao estimada %.1f graus" % phi)
-        if true_az is not None:
-            ax2.axvline(true_az, color='#d00000', ls=':', lw=1.4,
-                        label="fonte modelada %.1f graus (erro %+.1f)"
-                        % (true_az, (phi - true_az + 180) % 360 - 180))
-        ax2.set_xlim(0, 360)
-        ax2.set_xticks(range(0, 361, 45))
-        ax2.set_ylim(-1.05, 1.05)
-        ax2.set_xlabel("azimute vizinho -> mestre (graus)")
-        ax2.set_ylabel("assimetria a = (Ec - Ea) / (Ec + Ea)")
-        ax2.set_title("Assimetria x azimute", fontsize=10)
-        ax2.legend(fontsize=8, loc='lower left')
-
-        ax3 = fig.add_subplot(gs[0, 1])
-        ax3.text(0.0, 1.0,
-                 "Como ler:\n"
-                 "- a autocorrelacao de um OBN e sempre simetrica: sozinha\n"
-                 "  nao diz de onde vem o ruido;\n"
-                 "- na correlacao com um vizinho a energia fica do lado\n"
-                 "  causal (tau > 0, vermelho) quando o ruido chega antes no\n"
-                 "  mestre, e do lado acausal (azul) quando chega antes no\n"
-                 "  vizinho; o pico fica perto de tau = (r_viz - r_mestre)/c;\n"
-                 "- a > 0: fonte do lado do mestre; a varia como cosseno do\n"
-                 "  azimute do par, e o maximo do ajuste e a direcao do ruido.\n\n"
-                 "Arquivo: %s\nBanda %.1f-%.1f Hz, c = %.0f m/s, janela %.0f s,\n"
-                 "branqueamento %s; janela da assimetria |tau| <= d/c + 0.25 s"
-                 % (self._noiseFilesLabel(path), fmin, fmax, vel, cfg['seg_len'],
-                    'sim' if cfg['whiten'] else 'nao'),
-                 va='top', ha='left', fontsize=9, transform=ax3.transAxes)
-        ax3.axis('off')
-        fig.suptitle("QC da assimetria da correlacao -- %s: ruido vindo de %.1f graus"
-                     % (label, phi), fontsize=12)
-
-        win_dlg = QDialog(self)
-        win_dlg.setAttribute(Qt.WA_DeleteOnClose)
-        win_dlg.setWindowTitle("QC da assimetria -- %s" % label)
-        lay_ = QVBoxLayout(win_dlg)
-        canvas = FigureCanvasQTAgg(fig)
-        lay_.addWidget(NavigationToolbar2QT(canvas, win_dlg))
-        lay_.addWidget(canvas, 1)
-        win_dlg.resize(1200, 820)
-        win_dlg.show()
-        return win_dlg, fig
 
     def _addGeneratedLayer(self, key, title, layer, path, geom, prev=None,
                            top=True, style=None, **extra):
