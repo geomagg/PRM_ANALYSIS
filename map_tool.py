@@ -1,8 +1,10 @@
+import html
 import math
 
 from PyQt5.QtCore import pyqtSignal, Qt
 from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import QMessageBox, QLabel
+from PyQt5.QtWidgets import (QLabel, QDialog, QVBoxLayout,
+                             QTextBrowser)
 from qgis.core import (QgsGeometry, QgsPointXY, QgsRectangle, QgsWkbTypes,
                        QgsFeatureRequest, QgsSpatialIndex, QgsDistanceArea,
                        QgsProject, QgsVectorLayer)
@@ -349,12 +351,47 @@ class ConnectTool(QgsMapToolEmitPoint):
 
 class infoTool(QgsMapToolIdentify):
     """ Map tool to show every attribute (plus X/Y) of the point clicked,
-    on whichever visible vector layer is on top. Works for any layer --
-    it doesn't assume specific column names. """
+    on whichever visible vector layer is on top (else the value of a
+    raster there). Works for any layer -- it doesn't assume specific
+    column names. The answer goes to a non-modal window that stays open
+    and is updated at each click (no Enter needed between clicks); the
+    point clicked is marked on the map while the tool is active. """
 
     def __init__(self, canvas):
         self.windows = canvas
         QgsMapToolIdentify.__init__(self, canvas)
+        self.dlg = None
+        self.text = None
+        self.marker = None
+
+    def _window(self):
+        if self.dlg is None:
+            self.dlg = QDialog(self.windows.window())
+            self.dlg.setWindowFlags(self.dlg.windowFlags() | Qt.Tool)
+            self.dlg.setAttribute(Qt.WA_ShowWithoutActivating)
+            lay = QVBoxLayout(self.dlg)
+            self.text = QTextBrowser()
+            lay.addWidget(self.text)
+            self.dlg.resize(380, 320)
+        return self.dlg
+
+    def _show(self, title, rows, pt):
+        dlg = self._window()
+        dlg.setWindowTitle("Info -- %s" % title)
+        self.text.setHtml("<table cellspacing=2>%s</table>" % "".join(
+            "<tr><td><b>%s</b></td><td>%s</td></tr>" % (html.escape(str(k)),
+                                                        html.escape(str(v)))
+            for k, v in rows))
+        if not dlg.isVisible():
+            dlg.show()
+        if self.marker is None:
+            self.marker = QgsVertexMarker(self.windows)
+            self.marker.setColor(QColor('#ff0000'))
+            self.marker.setIconType(QgsVertexMarker.ICON_CROSS)
+            self.marker.setIconSize(16)
+            self.marker.setPenWidth(2)
+        self.marker.setCenter(pt)
+        self.marker.show()
 
     def canvasReleaseEvent(self, event):
         found = self.identify(event.x(), event.y(),
@@ -367,24 +404,32 @@ class infoTool(QgsMapToolIdentify):
             if not found:
                 return
             pt = self.toMapCoordinates(event.pos())
-            info = ["%s: %s" % (k, v) for k, v in found[0].mAttributes.items()]
-            info.append("X/Y: %0.1f, %0.1f" % (pt.x(), pt.y()))
-            QMessageBox.information(self.windows,
-                                    "Info -- %s" % found[0].mLayer.name(),
-                                    "\n".join(info))
+            rows = list(found[0].mAttributes.items())
+            rows.append(("X/Y", "%0.1f, %0.1f" % (pt.x(), pt.y())))
+            self._show(found[0].mLayer.name(), rows, pt)
             return
 
         layer = found[0].mLayer
         feature = found[0].mFeature
-        info = ["%s: %s" % (field.name(), feature.attribute(field.name()))
+        rows = [(field.name(), feature.attribute(field.name()))
                 for field in feature.fields()]
+        pt = self.toMapCoordinates(event.pos())
         geometry = feature.geometry()
         if geometry and not geometry.isEmpty():
             pt = geometry.centroid().asPoint()
-            info.append("X/Y: %0.1f, %0.1f" % (pt.x(), pt.y()))
+            rows.append(("X/Y", "%0.1f, %0.1f" % (pt.x(), pt.y())))
+        self._show(layer.name(), rows, pt)
 
-        QMessageBox.information(self.windows, "Info -- %s" % layer.name(),
-                                "\n".join(info))
+    def deactivate(self):
+        """ Leaving the Info tool: hide the marker (the window stays, with
+        the last answer, until closed). """
+        if self.marker is not None:
+            try:
+                self.windows.scene().removeItem(self.marker)
+            except RuntimeError:          # canvas already gone (closing)
+                pass
+            self.marker = None
+        QgsMapToolIdentify.deactivate(self)
 
 
 class RectSelectTool(QgsMapToolEmitPoint):
