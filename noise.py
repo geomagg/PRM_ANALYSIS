@@ -23,7 +23,9 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
+import time
 
 import numpy as np
 
@@ -53,6 +55,23 @@ def _bandpass(x, fs, fmin, fmax, taper=0.15):
     if hi2 > fmax:
         m[r] = 0.5 + 0.5 * np.cos(np.pi * (f[r] - fmax) / (hi2 - fmax))
     return np.fft.irfft(X * m, n)
+
+
+def detrend(traces, chunk=64):
+    """ Traces (n, nt) minus the least-squares straight line (mean + linear
+    trend) of each one, float32. """
+    tr = np.atleast_2d(np.asarray(traces, dtype=np.float32))
+    nt = tr.shape[1]
+    if nt < 2:
+        return tr - tr.mean(axis=1, keepdims=True)
+    t = np.linspace(-1.0, 1.0, nt)
+    out = np.empty(tr.shape, np.float32)
+    for a in range(0, len(tr), chunk):
+        b = tr[a:a + chunk].astype(np.float64)
+        m = b.mean(axis=1, keepdims=True)
+        k = (b @ t)[:, None] / (t @ t)
+        out[a:a + chunk] = b - m - k * t
+    return out
 
 
 def _pink(n, rng):
@@ -934,14 +953,45 @@ CSEIS_HEADERS = [
 ]
 
 
+# start of the recording, in the .cseis made from HDF5 (the same as
+# time_samp1; with `mes`, `dia` is the day of the month, not the julian day)
+TIME_HEADERS = [
+    ('ano', 'i', 'Start of the recording: year'),
+    ('mes', 'i', 'Start of the recording: month'),
+    ('dia', 'i', 'Start of the recording: day of the month'),
+    ('hora', 'i', 'Start of the recording: hour'),
+    ('min', 'i', 'Start of the recording: minute'),
+    ('seg', 'i', 'Start of the recording: second'),
+]
+
+
 def writeCseis(path, data, fs, headers, defs=None):
-    """ .cseis readable by SeaView/seaseis: one trace per row of data
-    (n, ns) float32, sample interval 1/fs; headers = list (per trace) of
+    """ createCseis with the samples of `data` (n, ns) float32. """
+    data = np.atleast_2d(np.asarray(data, dtype='<f4'))
+    out = createCseis(path, data.shape[0], data.shape[1], fs, headers, defs)
+    out[:] = data
+    out.flush()
+
+
+def createCseis(path, n, ns, fs, headers, defs=None):
+    """ .cseis readable by SeaView/seaseis with n traces of ns samples, all
+    zero; returns the samples as a writable (n, ns) map of the file, so that
+    long data can be written in pieces. Sample interval 1/fs; headers = list (per trace) of
     dicts name -> value for the headers in `defs` (default CSEIS_HEADERS;
     missing values = 0). trcno, nsamp and sampint_us are filled in. """
+    head, hv, trace = _cseisHead(n, ns, fs, headers, defs)
+    with open(path, 'wb') as fh:
+        fh.write(head)
+        fh.truncate(len(head) + n * trace.itemsize)
+    out = np.memmap(path, dtype=trace, mode='r+', offset=len(head), shape=(n,))
+    out['h'] = hv
+    return out['s']
+
+
+def _cseisHead(n, ns, fs, headers, defs=None):
+    """ (bytes before the first trace, trace headers (n,), dtype of one trace
+    with fields h = headers and s = samples) of a .cseis. """
     defs = defs or CSEIS_HEADERS
-    data = np.atleast_2d(np.asarray(data, dtype='<f4'))
-    n, ns = data.shape
     dt_ms = 1000.0 / fs
     h = bytearray()
     h += struct.pack('<ifiiif', ns, dt_ms, 110, 500, 0, 1.0)  # XT domain
@@ -962,14 +1012,8 @@ def writeCseis(path, data, fs, headers, defs=None):
         for k, v in vals.items():
             if k in rec.names and v is not None:
                 hv[k][i] = v
-    with open(path, 'wb') as fh:
-        fh.write(b'CSEIS0.4')
-        fh.write(struct.pack('<i', len(h)))
-        fh.write(bytes(h))
-        out = np.empty(n, dtype=[('h', rec), ('s', '<f4', (ns,))])
-        out['h'] = hv
-        out['s'] = data
-        out.tofile(fh)
+    return (b'CSEIS0.4' + struct.pack('<i', len(h)) + bytes(h), hv,
+            np.dtype([('h', rec), ('s', '<f4', (ns,))]))
 
 
 def readCseis(path, mmap=False):
@@ -1106,12 +1150,14 @@ def traceIds(h, path, n, first=0):
 
 
 # start time of each trace: (year, julian day, hour, min, sec) headers under
-# any of these names, else time_samp1 (+ time_samp1_us), seconds since 1970
+# any of these names (day of the month when there is also a month header),
+# else time_samp1 (+ time_samp1_us), seconds since 1970
 _TIME_NAMES = (('ano', 'year', 'time_year', 'yr'),
                ('dia', 'dia_juliano', 'julian_day', 'jday', 'day', 'time_day'),
                ('hora', 'hour', 'time_hour', 'hr'),
                ('min', 'minute', 'time_min'),
                ('seg', 'sec', 'second', 'time_sec'))
+_MONTH_NAMES = ('mes', 'month', 'time_month')
 
 
 def traceStartTimes(h):
@@ -1127,10 +1173,16 @@ def traceStartTimes(h):
     if len(found) == 5:
         yr, jd, hr, mi, se = (np.asarray(h[k], dtype=float) for k in found)
         if np.all(yr > 0) and np.all(jd > 0):
-            days = np.array([(np.datetime64('%04d-01-01' % int(a)) -
+            k = next((k for k in _MONTH_NAMES if k in h and np.all(h[k] > 0)), None)
+            month = np.ones(len(yr)) if k is None else np.asarray(h[k])
+            days = np.array([(np.datetime64('%04d-%02d-01' % (int(a), int(m))) -
                               np.datetime64('1970-01-01')).astype(int)
-                             for a in yr], dtype=float)
+                             for a, m in zip(yr, month)], dtype=float)
+            if k is not None:
+                found.insert(1, k)
             t0 = (days + jd - 1) * 86400.0 + hr * 3600.0 + mi * 60.0 + se
+            if 'time_samp1_us' in h:
+                t0 = t0 + np.asarray(h['time_samp1_us'], dtype=float) * 1e-6
             return t0, ' '.join(found)
     if 'time_samp1' in h:
         t0 = np.asarray(h['time_samp1'], dtype=float)
@@ -1157,7 +1209,465 @@ def timeAlignment(h, fs):
                 spread=spread, dt0=dt0)
 
 
-def loadNoise(paths):
+# ---------------------------------------------------------------------------
+# Recorded PRM data in HDF5 (DATA/PRM/*.h5): one group per receiver
+#   /<id>  attrs Id, GroupX, GroupY
+#   /<id>/<component>/traces      (nrec, ns) float32, attrs dt_s
+#   /<id>/<component>/trace_info  TraceIdx, Year, Day (julian), Hour,
+#                                 Minute, Second of each record
+# Records of one receiver are consecutive pieces of a continuous recording.
+#
+# OBN recordings use another layout ("array"): one record of every receiver
+#   /data (nreceivers, nchannels, ns) float32; with 2 channels:
+#       1 = hydrophone, 2 = vertical geophone (H5_CHANNELS)
+#   /header/dt [s], /header/time [s since 1970]
+#   /metadata/REC_X, REC_Y, elevation, sensor_id ('..._RID<9 digits>.P...'),
+#   /metadata/year, day, hour, minute, second
+H5_COMPONENT = 'P_Hydrophone'
+H5_INSTALL = ("o Python do programa nao tem o modulo h5py (leitura de HDF5). "
+              "Instale com:  sudo dnf install python3-h5py")
+
+
+def _epoch(year, day, hour, minute, second):
+    """ Seconds since 1970 of (year, julian day, h, min, s) arrays. """
+    year = np.asarray(year, dtype=int)
+    days = np.array([(np.datetime64('%04d-01-01' % a) -
+                      np.datetime64('1970-01-01')).astype(int) for a in year],
+                    dtype=float)
+    return ((days + np.asarray(day, dtype=float) - 1) * 86400.0 +
+            np.asarray(hour, dtype=float) * 3600.0 +
+            np.asarray(minute, dtype=float) * 60.0 +
+            np.asarray(second, dtype=float))
+
+
+H5_CHANNELS = ('hidrofone', 'geofone_vertical')
+
+
+def h5ChannelName(channel, nchan):
+    """ Name of channel 1, 2, ... of the array layout (canal<n> when the
+    file does not have the usual 2 channels). """
+    if nchan == len(H5_CHANNELS):
+        return H5_CHANNELS[channel - 1]
+    return 'canal%d' % channel
+
+
+def h5Channels(path):
+    """ Number of channels of an HDF5 file in the array layout (/data);
+    0 for the layout with one group per receiver. """
+    try:
+        import h5py
+    except ImportError:
+        raise ImportError(H5_INSTALL)
+    with h5py.File(path, 'r') as f:
+        return _h5ArrayChannels(f)
+
+
+def _h5ArrayChannels(f):
+    d = f.get('data')
+    return int(d.shape[1]) if getattr(d, 'ndim', 0) == 3 else 0
+
+
+def _readH5Array(f, channel, attrs, samples=True):
+    """ readH5 of the array layout: channel = 1, 2, ... Also returns z
+    (depth, positive) and clock_diff_s = /header/time minus the start in
+    /metadata in whole hours (None if one is missing). The start used is
+    /header/time moved to the hour of /metadata: the seconds of /metadata
+    are always 0, even in the files that start at 10, 20, ... s.
+    samples=False: without traces, dead and rms (nothing of /data is read). """
+    data = f['data']
+    n, nchan, ns = data.shape
+    if not 1 <= channel <= nchan:
+        raise ValueError("canal %d nao existe (o arquivo tem %d)" % (channel, nchan))
+    if not n or not ns:
+        raise ValueError("/data esta vazio")
+
+    def get(name):
+        d = f.get(name)
+        return None if d is None else np.atleast_1d(d[()])
+
+    def column(name):
+        v = get('metadata/' + name)
+        if v is not None and len(v) != n:
+            raise ValueError("metadata/%s tem %d valores para %d receptores"
+                             % (name, len(v), n))
+        return v
+    dt = get('header/dt')
+    if dt is None or not dt[0] > 0:
+        raise ValueError("sem header/dt")
+    fs = 1.0 / float(dt[0])
+
+    sensor = column('sensor_id')
+    if sensor is None:
+        raise ValueError("sem metadata/sensor_id")
+    ids = []
+    for s in sensor:
+        s = s.decode('utf-8', 'replace') if isinstance(s, bytes) else str(s)
+        m = re.search(r'RID(\d+)', s)
+        if not m:
+            raise ValueError("sensor_id sem RID<numero>: %s" % s)
+        ids.append(m.group(1))
+
+    clock = get('header/time')
+    clock = None if clock is None else float(clock[0])
+    parts = [column(k) for k in ('year', 'day', 'hour', 'minute', 'second')]
+    diff = None
+    if any(p is None for p in parts):
+        if clock is None:
+            raise ValueError("sem tempo de inicio (metadata ou header/time)")
+        first = np.full(n, clock)
+    else:
+        first = _epoch(*parts) if clock is None else (
+            parts[2] * 3600.0 + parts[3] * 60.0 + parts[4])
+        if np.ptp(first) > 0:
+            raise ValueError("receptores com inicios diferentes em /metadata")
+        if clock is not None:
+            # whole hours between the two clocks (either date)
+            diff = 3600.0 * round(((clock - first[0] + 43200) % 86400 - 43200) / 3600.0)
+            first = np.full(n, clock - diff)
+    nan = np.full(n, np.nan)
+    x, y, elev = (nan if v is None else v.astype(float)
+                  for v in (column('REC_X'), column('REC_Y'), column('elevation')))
+    d = dict(fs=fs, t0=float(first[0]), ids=ids, x=x, y=y, z=np.abs(elev),
+             first=first, nrec=np.ones(n, int), rec_s=ns / fs,
+             gap_s=np.zeros(n), component=h5ChannelName(channel, nchan),
+             attrs=attrs, clock_diff_s=diff, nt=ns)
+    if samples:
+        tr = data[:, channel - 1, :].astype(np.float32)
+        d.update(traces=tr, dead=np.ptp(tr, axis=1) == 0,
+                 rms=tr.std(axis=1, dtype=np.float64))
+    return d
+
+
+def readH5(path, component=H5_COMPONENT, progress=None, channel=1):
+    """ PRM recording in HDF5 -> dict:
+    traces (n, nt) float32 -- the records of each receiver placed at their
+        start time on a common time axis (zeros where a record is missing),
+    fs, t0 (start of the axis, s since 1970), ids (str, from Id), x, y,
+    first (start of the first record of each receiver), nrec, rec_s
+    (record length), gap_s (missing time of each receiver), dead (receivers
+    whose samples are all equal), rms (of each receiver), component, attrs
+    (of the file).
+    progress(i, n) is called per receiver.
+    Files in the array layout (/data): see _readH5Array; `channel` is used
+    instead of `component`. """
+    try:
+        import h5py
+    except ImportError:
+        raise ImportError(H5_INSTALL)
+    with h5py.File(path, 'r') as f:
+        attrs = {k: (v.decode() if isinstance(v, bytes) else
+                     v.item() if hasattr(v, 'item') else v)
+                 for k, v in f.attrs.items()}
+        if _h5ArrayChannels(f):
+            return _readH5Array(f, channel, attrs)
+        keys = [k for k in f.keys() if isinstance(f[k], h5py.Group)]
+        recs = []
+        dt = None
+        for i, k in enumerate(keys):
+            g = f[k]
+            comp = component if component in g else next(
+                (c for c in g.keys() if 'traces' in g[c]), None)
+            if comp is None:
+                continue
+            ds = g[comp]['traces']
+            d = float(ds.attrs.get('dt_s', attrs.get('dt_s', 0)) or 0)
+            if d <= 0:
+                raise ValueError("%s: sem dt_s" % k)
+            if dt is None:
+                dt = d
+            elif abs(d - dt) > 1e-9:
+                raise ValueError("amostragem diferente em %s (%g x %g s)"
+                                 % (k, d, dt))
+            ti = g[comp]['trace_info'][:]
+            t = _epoch(ti['Year'], ti['Day'], ti['Hour'], ti['Minute'],
+                       ti['Second'])
+            recs.append((str(int(g.attrs.get('Id', int(k)))),
+                         float(g.attrs.get('GroupX', np.nan)),
+                         float(g.attrs.get('GroupY', np.nan)),
+                         comp, t, ds[:].astype(np.float32)))
+            if progress:
+                progress(i + 1, len(keys))
+    if not recs:
+        raise ValueError("nenhum receptor com tracos em %s" % path)
+    fs = 1.0 / dt
+    t0 = min(r[4].min() for r in recs)
+    nt = max(int(round((r[4].max() - t0) * fs)) + r[5].shape[1] for r in recs)
+    n = len(recs)
+    out = np.zeros((n, nt), np.float32)
+    first, gap, nrec, dead = (np.zeros(n), np.zeros(n), np.zeros(n, int),
+                              np.zeros(n, bool))
+    for i, (_, _, _, _, t, tr) in enumerate(recs):
+        cover = np.zeros(nt, bool)
+        for j in np.argsort(t):
+            a = int(round((t[j] - t0) * fs))
+            b = min(a + tr.shape[1], nt)
+            out[i, a:b] = tr[j, :b - a]
+            cover[a:b] = True
+        first[i] = t.min()
+        gap[i] = (nt - cover.sum()) / fs
+        nrec[i] = len(t)
+        dead[i] = bool(np.ptp(tr) == 0)
+    rec_s = max(r[5].shape[1] for r in recs) / fs
+    rms = out.std(axis=1, dtype=np.float64)          # RMS about the mean
+    return dict(traces=out, fs=fs, t0=float(t0), ids=[r[0] for r in recs],
+                x=np.array([r[1] for r in recs]), y=np.array([r[2] for r in recs]),
+                first=first, nrec=nrec, rec_s=rec_s, gap_s=gap, dead=dead,
+                rms=rms,
+                component=recs[0][3], attrs=attrs)
+
+
+def h5ToCseis(path, out, component=H5_COMPONENT, progress=None, channel=1):
+    """ PRM or OBN HDF5 recording -> .cseis (one continuous trace per receiver,
+    chan=1, receiver in linenum/rcv/obn_id, rec_x/rec_y, time_samp1 = start
+    of the common time axis) + <name>.json (source, ids, per receiver
+    first record, missing time, dead). Returns the readH5 dict (without
+    the traces). """
+    d = readH5(path, component, progress, channel)
+    writeCseis(out, d['traces'], d['fs'], _h5Heads(d),
+               CSEIS_HEADERS + TIME_HEADERS)
+    d.pop('traces')
+    _h5Sidecar(out, d, [path])
+    return d
+
+
+def timeHeads(t0):
+    """ time_samp1 and the TIME_HEADERS values of a start time (s since 1970). """
+    sec = int(math.floor(t0))
+    t = time.gmtime(sec)
+    return dict(time_samp1=sec, time_samp1_us=int(round((t0 - sec) * 1e6)),
+                ano=t.tm_year, mes=t.tm_mon, dia=t.tm_mday, hora=t.tm_hour,
+                min=t.tm_min, seg=t.tm_sec)
+
+
+def _h5Heads(d):
+    """ .cseis trace headers of a readH5 dict. """
+    lines, obns = lineObn(d['ids'])
+    start = timeHeads(d['t0'])
+    heads = [dict(start, ffid=lines[i], linenum=lines[i], chan=1, rcv=obns[i],
+                  obn_id=_idNumber(d['ids'][i]), rec_x=d['x'][i],
+                  rec_y=d['y'][i]) for i in range(len(d['ids']))]
+    for i, z in enumerate(d.get('z', ())):
+        if np.isfinite(z):
+            heads[i]['rec_wdep'] = z
+    return heads
+
+
+def _h5Sidecar(out, d, paths):
+    """ <name>.json of a .cseis made from the HDF5 files `paths`. """
+    obn = len(d['ids'][0]) == 9             # OBN ids have 9 digits, PRM 8
+    meta = dict(kind='data', time_headers=True, clock_diff_s=d.get('clock_diff_s'),
+                receivers='obn_receivers' if obn else 'prm_receivers',
+                source_h5=os.path.abspath(paths[0]),
+                source_h5s=[os.path.abspath(p) for p in paths],
+                component=d['component'],
+                t0=d['t0'], rec_s=d['rec_s'],
+                first=d['first'].tolist(), nrec=d['nrec'].tolist(),
+                gap_s=d['gap_s'].tolist(), dead=d['dead'].tolist(),
+                rms=d['rms'].tolist(),
+                h5_attrs=d['attrs'], ids=list(d['ids']))
+    with open(_sidecar(out), 'w') as fh:
+        json.dump(meta, fh, indent=1, default=str)
+
+
+def _joinPlan(parts, out, nfiles=1):
+    """ How to join readH5 dicts (with path and nt = samples) in time: sorts
+    `parts`, sets a = first sample of each one, and returns (dict with the
+    fields common to the result, id -> trace, number of samples). Checks
+    that they fit together and that nfiles outputs fit in the disk. """
+    parts.sort(key=lambda d: d['t0'])
+    ids, pos = [], {}
+    x, y, z = [], [], []
+    for d in parts:
+        name = os.path.basename(d['path'])
+        if len(set(d['ids'])) != len(d['ids']):
+            raise ValueError("%s: receptor repetido" % name)
+        if abs(d['fs'] - parts[0]['fs']) > 1e-6 * d['fs']:
+            raise ValueError("%s: amostragem diferente dos outros arquivos" % name)
+        if d['component'] != parts[0]['component']:
+            raise ValueError("%s: componente %s, os outros tem %s"
+                             % (name, d['component'], parts[0]['component']))
+        dz = d.get('z', np.full(len(d['ids']), np.nan))
+        for i, s in enumerate(d['ids']):
+            if s not in pos:
+                pos[s] = len(ids)
+                ids.append(s)
+                x.append(d['x'][i])
+                y.append(d['y'][i])
+                z.append(dz[i])
+    fs, t0 = parts[0]['fs'], parts[0]['t0']
+    for d in parts:
+        d['a'] = int(round((d['t0'] - t0) * fs))
+    for a, b in zip(parts, parts[1:]):
+        if b['a'] < a['a'] + a['nt']:
+            raise ValueError("%s e %s cobrem o mesmo tempo"
+                             % (os.path.basename(a['path']), os.path.basename(b['path'])))
+    n, nt = len(ids), parts[-1]['a'] + parts[-1]['nt']
+    need = 4.0 * n * nt * nfiles
+    free = shutil.disk_usage(os.path.dirname(os.path.abspath(out))).free
+    if need > 0.95 * free or nt > 2 ** 31 - 1:
+        raise ValueError("de %s a %s sao %.1f h, %.1f GB em .cseis (livres: "
+                         "%.1f GB). Escolha arquivos mais proximos no tempo."
+                         % (os.path.basename(parts[0]['path']),
+                            os.path.basename(parts[-1]['path']),
+                            nt / fs / 3600, need / 1e9, free / 1e9))
+    res = dict(fs=fs, t0=t0, ids=ids, x=np.array(x), y=np.array(y), z=np.array(z),
+               rec_s=max(d['rec_s'] for d in parts),
+               component=parts[0]['component'], attrs=parts[0]['attrs'],
+               clock_diff_s=parts[0].get('clock_diff_s'))
+    return res, pos, nt
+
+
+H5_JOIN_BYTES = 768e6      # samples in memory while joining array files
+H5_JOIN_OPEN = 300         # input files kept open
+
+
+def h5ArraysToCseis(paths, outs, progress=None):
+    """ One or more HDF5 files of the array layout joined in time -> one
+    .cseis + .json per channel (outs[0] = channel 1, ...), as h5sToCseis.
+    The samples go through memory a block of receivers at a time, with all
+    channels together, so that every file is read once and the outputs are
+    written from start to end. progress(i, n) per piece read. """
+    try:
+        import h5py
+    except ImportError:
+        raise ImportError(H5_INSTALL)
+    nchan = len(outs)
+    files, tmps, fouts = {}, [o + '.tmp' for o in outs], []
+
+    def opened(path):
+        if path not in files:
+            if len(files) >= H5_JOIN_OPEN:
+                files.pop(next(iter(files))).close()
+            files[path] = h5py.File(path, 'r')
+        return files[path]
+    try:
+        parts = []
+        for p in paths:
+            f = opened(p)
+            if _h5ArrayChannels(f) != nchan:
+                raise ValueError("%s: numero de canais diferente" % os.path.basename(p))
+            d = _readH5Array(f, 1, {}, samples=False)
+            d['path'] = p
+            parts.append(d)
+        res, pos, nt = _joinPlan(parts, outs[0], nchan)
+        fs, n = res['fs'], len(res['ids'])
+        head, hv, trace = _cseisHead(n, nt, fs, _h5Heads(res),
+                                     CSEIS_HEADERS + TIME_HEADERS)
+        for d in parts:
+            d['row'] = np.array([pos[s] for s in d['ids']])
+        first, cover = np.full(n, np.inf), np.zeros(n)
+        nrec = np.zeros(n, int)
+        for d in parts:
+            first[d['row']] = np.minimum(first[d['row']], d['first'])
+            cover[d['row']] += d['nt'] / fs
+            nrec[d['row']] += 1
+        rms = np.zeros((nchan, n))
+        low, high = np.full((nchan, n), np.inf), np.full((nchan, n), -np.inf)
+        step = max(1, int(H5_JOIN_BYTES / (nchan * trace.itemsize)))
+        starts = range(0, n, step)
+        done, total = 0, len(starts) * len(parts)
+        for t in tmps:
+            fouts.append(open(t, 'wb'))
+            fouts[-1].write(head)
+        for r0 in starts:
+            r1 = min(r0 + step, n)
+            block = [np.zeros(r1 - r0, dtype=trace) for _ in outs]
+            for d in parts:
+                src = np.flatnonzero((d['row'] >= r0) & (d['row'] < r1))
+                if len(src):
+                    data = opened(d['path'])['data']
+                    if src[-1] - src[0] + 1 == len(src):
+                        tr = data[src[0]:src[-1] + 1]
+                    else:
+                        tr = data[src]
+                    rows = d['row'][src]
+                    k = rows - r0
+                    if (np.diff(k) == 1).all():
+                        k = slice(k[0], k[-1] + 1)
+                    for c in range(nchan):
+                        block[c]['s'][k, d['a']:d['a'] + d['nt']] = tr[:, c]
+                    low[:, rows] = np.minimum(low[:, rows], tr.min(axis=2).T)
+                    high[:, rows] = np.maximum(high[:, rows], tr.max(axis=2).T)
+                done += 1
+                if progress:
+                    progress(done, total)
+            for c in range(nchan):
+                block[c]['h'] = hv[r0:r1]
+                rms[c, r0:r1] = [v.std(dtype=np.float64) for v in block[c]['s']]
+                block[c].tofile(fouts[c])
+            del block
+        for fh in fouts:
+            fh.close()
+        gap = nt / fs - cover
+        for c, (t, o) in enumerate(zip(tmps, outs)):
+            os.replace(t, o)
+            _h5Sidecar(o, dict(res, component=h5ChannelName(c + 1, nchan),
+                               first=first, nrec=nrec,
+                               gap_s=np.where(gap < 0.5 / fs, 0.0, gap),
+                               dead=low[c] == high[c], rms=rms[c]),
+                       [d['path'] for d in parts])
+    finally:
+        for fh in list(files.values()) + fouts:
+            fh.close()
+        for t in tmps:
+            if os.path.exists(t):
+                os.remove(t)
+
+
+def h5sToCseis(paths, out, component=H5_COMPONENT, progress=None, channel=1):
+    """ Several HDF5 recordings joined in time -> one .cseis + .json, as
+    h5ToCseis: each receiver (matched by id) is one trace and each file goes
+    to its start time, whatever the order of `paths`; missing time stays
+    zero. One file is in memory at a time. progress(i, n) per file read
+    (every file is read twice). """
+    if len(paths) == 1:
+        return h5ToCseis(paths[0], out, component, progress, channel)
+    parts = []
+    for k, p in enumerate(paths):
+        d = readH5(p, component, None, channel)
+        d['nt'] = d.pop('traces').shape[1]
+        d['path'] = p
+        parts.append(d)
+        if progress:
+            progress(k + 1, 2 * len(paths))
+    res, pos, nt = _joinPlan(parts, out)
+    fs, n = res['fs'], len(res['ids'])
+    first, cover = np.full(n, np.inf), np.zeros(n)
+    nrec = np.zeros(n, int)
+    total, square = np.zeros(n), np.zeros(n)
+    low, high = np.full(n, np.inf), np.full(n, -np.inf)
+    tmp = out + '.tmp'
+    try:
+        data = createCseis(tmp, n, nt, fs, _h5Heads(res),
+                           CSEIS_HEADERS + TIME_HEADERS)
+        for k, d in enumerate(parts):
+            tr = readH5(d['path'], component, None, channel)['traces']
+            rows = np.array([pos[s] for s in d['ids']])
+            data[rows, d['a']:d['a'] + d['nt']] = tr
+            first[rows] = np.minimum(first[rows], d['first'])
+            cover[rows] += d['nt'] / fs - d['gap_s']
+            nrec[rows] += d['nrec']
+            total[rows] += tr.sum(axis=1, dtype=np.float64)
+            square[rows] += (tr.astype(np.float64) ** 2).sum(axis=1)
+            low[rows] = np.minimum(low[rows], tr.min(axis=1))
+            high[rows] = np.maximum(high[rows], tr.max(axis=1))
+            if progress:
+                progress(len(parts) + k + 1, 2 * len(parts))
+        data.flush()
+        del data
+        os.replace(tmp, out)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    gap = nt / fs - cover
+    res.update(first=first, nrec=nrec, gap_s=np.where(gap < 0.5 / fs, 0.0, gap),
+               dead=low == high,
+               rms=np.sqrt(np.maximum(square / nt - (total / nt) ** 2, 0)))
+    _h5Sidecar(out, res, [d['path'] for d in parts])
+    return res
+
+
+def loadNoise(paths, mmap=False):
     """ Noise traces from a .npz (modelling, old format) or one or more
     .cseis (modelled or recorded). Returns dict traces (n, nt) float32,
     ids, x, y, z (NaN when the file has no coordinates/depth -- fill them
@@ -1166,7 +1676,8 @@ def loadNoise(paths):
     .cseis: one trace per OBN; the id comes from the obn_id header, else
     linenum/rcv, else the L<line>N<obn> of the file name, else ffid/chan.
     A file named L<line>N<obn> with several traces at the same place is
-    taken as consecutive records of that OBN and joined in time. """
+    taken as consecutive records of that OBN and joined in time.
+    mmap: the traces of a single .cseis stay on disk (read when indexed). """
     if isinstance(paths, str):
         paths = [paths]
     paths = [p for p in paths if p]
@@ -1176,7 +1687,7 @@ def loadNoise(paths):
         return load(paths[0])
     traces, ids, xs, ys, zs, fs, meta = [], [], [], [], [], None, {}
     for p in paths:
-        tr, f, h = readCseis(p)
+        tr, f, h = readCseis(p, mmap=mmap and len(paths) == 1)
         if fs is None:
             fs = f
         elif abs(f - fs) > 1e-6 * fs:
@@ -1204,7 +1715,9 @@ def loadNoise(paths):
                 ids[-n:] = [str(s) for s in side_ids]
     nt = min(t.shape[1] for t in traces)
     traces = [t[:, :nt] for t in traces]               # common length
-    return dict(traces=np.vstack(traces).astype(np.float32),
+    traces = (traces[0] if mmap and len(traces) == 1 else
+              np.vstack(traces).astype(np.float32))
+    return dict(traces=traces,
                 ids=np.array(ids), x=np.concatenate(xs), y=np.concatenate(ys),
                 z=np.concatenate(zs), fs=float(fs), meta=meta)
 

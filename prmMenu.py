@@ -189,10 +189,11 @@ NOISE_DEFAULTS = dict(kind='drilling', x=None, y=None, depth=10.0, f0=8.0,
                       dir_fmin=None, dir_fmax=None, dir_c=None, seg_len=20.0,
                       whiten=True, k=8, dmax=None, dir_src_depth=10.0,
                       seaview='', plot_line=None, plot_fmin=None, plot_fmax=None,
+                      plot_detrend=True,
                       receivers='obn_receivers', beam_nfreq=16,
                       beam_mode='strong', beam_phase=True, beam_margin=None,
                       beam_cell=None,
-                      file_kind=None, data_file='',
+                      file_kind=None, data_file='', data_file_obn='', data_file_prm='',
                       vsg_masters='line', vsg_line=None, vsg_step=1,
                       vsg_rcv='line', vsg_radius=5000.0, vsg_sym=False,
                       vsg_maxlag=None,
@@ -215,6 +216,18 @@ NOISE_FILE_KINDS = (('drilling', 'Broca'), ('ship', 'Navio'),
 # Load Data: recorded .cseis (long records, one trace per receiver) in
 # <Work Directory>/DATA; also listed as 'Dados gravados' in the noise dialogs
 DATA_DIR = 'DATA'
+# its subfolders by receiver type: DATA/OBN (.cseis per line or .h5) and DATA/PRM
+# (.h5 recordings, converted to a .cseis beside them on loading); WORK
+# folders (intermediate files) are not listed
+DATA_KINDS = {'obn': dict(sub='OBN', name='OBN',
+                          filter="Dado OBN (*.cseis *.h5 *.hdf5);;"
+                                 "So HDF5 (*.h5 *.hdf5);;"
+                                 "Todos os arquivos (*)"),
+              'prm': dict(sub='PRM', name='PRM',
+                          filter="HDF5 PRM (*.h5 *.hdf5);;SeaSeis (*.cseis);;"
+                                 "Todos os arquivos (*)")}
+DATA_SKIP = ('WORK',)
+DATA_RMS_FACTOR = 10   # Load Data PRM: warn about receivers this much louder/weaker
 DATA_NEAR_M = 50.0     # a trace and a layer receiver closer than this = same
 # Beamforming do ruido: rasters in NOISE/BeamForming
 BEAM_DIR = 'BeamForming'
@@ -280,11 +293,41 @@ batimetria). Nas curvas abre o dialogo de curvas acima. As escolhas ficam
 guardadas por camada de origem. O Info sobre o raster mostra o valor
 interpolado.</p>
 <h3>Load Data (dado gravado)</h3>
-<p><b>Load Data &gt; Carregar dado</b> (Ctrl+D, ou o botao <b>D</b> azul na
-barra) -- escolhe um <code>.cseis</code> da pasta <code>DATA</code> da Work
-Directory (ex.: <code>DATA/L1281.cseis</code>), um traco por receptor, que
-pode ser de longa duracao: so os cabecalhos sao lidos (as amostras ficam no
-disco). Ao ler:</p>
+<p>A pasta <code>DATA</code> da Work Directory tem uma subpasta por tipo de
+receptor (as pastas <code>WORK</code> dentro delas sao ignoradas). O botao
+<b>D</b> azul da barra abre o mesmo menu.</p>
+<ul>
+<li><b>Load Data &gt; Carregar dado OBN</b> (Ctrl+D) -- um <code>.cseis</code>
+de <code>DATA/OBN</code> (ex.: <code>DATA/OBN/L1281.cseis</code>), um traco
+por receptor, que pode ser de longa duracao: so os cabecalhos sao lidos (as
+amostras ficam no disco). Camada <i>Dado OBN</i> (quadrados azuis).
+Tambem aceita <code>.h5</code> com um unico <code>/data</code> (receptor x
+canal x amostra), <code>/header</code> e <code>/metadata</code> (ex.:
+<code>0103100900.h5</code>): e convertido direto em
+<code>&lt;nome&gt;_hidrofone.cseis</code> e
+<code>&lt;nome&gt;_geofone_vertical.cseis</code> ao lado do <code>.h5</code>, e o
+hidrofone e carregado (para o geofone, abra o <code>.cseis</code> dele).
+<b>Varios .h5</b> (Ctrl ou Shift + clique) sao juntados no tempo num so
+<code>.cseis</code>, um traco longo por receptor; tempo sem arquivo fica com
+zeros. Os cabecalhos <code>ano mes dia hora min seg</code> tem o inicio do
+primeiro arquivo. O id vem
+do numero depois de <code>RID</code> em <code>sensor_id</code>. O inicio e o
+<code>/header/time</code> na hora de <code>/metadata</code>; se as horas forem
+diferentes, a mensagem avisa.</li>
+<li><b>Load Data &gt; Carregar dado PRM</b> (Ctrl+Shift+D) -- uma gravacao
+do PRM em HDF5 de <code>DATA/PRM</code> (ex.:
+<code>20260214083000_HIDROFONE_50ms.h5</code>): um grupo por receptor (id de
+8 digitos, GroupX/GroupY) com os registros curtos (ex.: 10 s) do componente
+<code>P_Hydrophone</code> e o inicio de cada registro (Year Day Hour Minute
+Second). Na primeira vez os registros de cada receptor sao juntados, cada um
+no seu tempo, num <code>.cseis</code> ao lado do <code>.h5</code> (mesmo
+nome, com um <code>.json</code>); depois ele e reaproveitado. A mensagem diz
+se algum receptor comeca mais tarde, se faltam registros (ficam zeros) e
+quais receptores estao mortos (sinal constante). Camada <i>Dado PRM</i>
+(quadrados laranja). Precisa do modulo <code>h5py</code>
+(<code>sudo dnf install python3-h5py</code>).</li>
+</ul>
+<p>Ao ler:</p>
 <ul>
 <li><b>alinhamento do tempo</b> -- compara o inicio de cada traco pelos
 cabecalhos <code>ano dia hora min seg</code> (tambem aceitos
@@ -298,8 +341,10 @@ OBN/PRM receivers (mesma linha + node). Info: id, linha, receptor, traco,
 profundidade, inicio e atraso. A linha vem de <code>linenum</code> ou do
 nome do arquivo (<code>L&lt;linha&gt;</code>) e o node de <code>rcv</code>.</li>
 </ul>
-<p>O arquivo passa a ser o atual de <b>Plotar ruido</b> (botao na mensagem
-final, ou <b>Load Data &gt; Plotar dado / ruido</b>) e dos outros dialogos de
+<p><b>Para plotar o dado</b>: no <b>Layer Order</b>, botao direito na camada
+dele &gt; <b>Plotar dado (SeaView)...</b>. Cada arquivo carregado fica na sua
+propria camada.</p>
+<p>O arquivo passa a ser tambem o atual de <b>Plotar ruido</b> e dos outros dialogos de
 ruido (direcao, beamforming, VSG): em <b>Tipo de ruido</b> escolha <b>Dados
 gravados (DATA)</b>. Esses dialogos leem as amostras inteiras na memoria --
 num arquivo muito longo isso pode demorar. Os arquivos de DATA nunca
@@ -846,8 +891,8 @@ nao ha lixeira). <b>Manter o ruido</b> apaga so os derivados. A ultima linha
 beamforming (<code>NOISE/BeamForming</code>) nao entram.</p>
 
 <h4>Plotar ruido (SeaView)</h4>
-<p><b>Plotar ruido</b> (icone na barra, Ctrl+R, Modelagem de Ruido &gt;
-Plotar ruido... ou Load Data &gt; Plotar dado / ruido) -- so plota: grava os
+<p><b>Plotar ruido</b> (icone na barra, Ctrl+R, ou Modelagem de Ruido &gt;
+Plotar ruido...) -- so plota: grava os
 tracos da linha escolhida (ou de todas, ordenadas por linha/OBN) num
 <code>.cseis</code> e abre no <b>SeaView</b>, com os cabecalhos linha,
 receptor, coordenadas e profundidade. <b>Filtro passa-banda</b> opcional: com
@@ -1117,16 +1162,17 @@ class MainWindow(QMainWindow):
                     lambda _=False, k=key, f=fmt: self.loadLayer(k, f))
                 menu.addAction(act)
 
-        # Load Data: recorded .cseis of <Work Directory>/DATA
-        dataMenu = menubar.addMenu('Load Data')
-        self._addMenuAction(dataMenu, 'Carregar dado (.cseis de DATA)...',
-            lambda _=False: self.loadData(), shortcut='Ctrl+D',
-            tip='Dado gravado (.cseis, pode ser longo): checa se os tracos '
-                'comecam no mesmo tempo e mostra os receptores no mapa')
-        self._addMenuAction(dataMenu, 'Plotar dado / ruido (SeaView)...',
-            lambda _=False: self.plotNoise(),
-            tip='O mesmo Plotar ruido: o dado carregado aparece em Tipo de '
-                'ruido > Dados gravados (DATA)')
+        # Load Data: recorded data of <Work Directory>/DATA/OBN and DATA/PRM
+        dataMenu = self.dataMenu = menubar.addMenu('Load Data')
+        self._addMenuAction(dataMenu, 'Carregar dado OBN (.cseis ou .h5 de DATA/OBN)...',
+            lambda _=False: self.loadData('obn'), shortcut='Ctrl+D',
+            tip='Dado gravado de OBN (.cseis por linha, pode ser longo): checa '
+                'se os tracos comecam no mesmo tempo e mostra os receptores no mapa')
+        self._addMenuAction(dataMenu, 'Carregar dado PRM (.h5 de DATA/PRM)...',
+            lambda _=False: self.loadData('prm'), shortcut='Ctrl+Shift+D',
+            tip='Gravacao do PRM em HDF5 (registros de cada receptor): junta '
+                'os registros num .cseis, checa o tempo e mostra os receptores '
+                'no mapa')
 
         # Computation
         compMenu = menubar.addMenu('Computation')
@@ -1322,10 +1368,12 @@ class MainWindow(QMainWindow):
         self.actionData = QAction(self._letterIcon('D', '#0050c8'),
                                   'Load Data', self)
         self.actionData.setStatusTip(
-            'Load Data: dado gravado (.cseis da pasta DATA) -- checa o '
-            'alinhamento do tempo dos tracos e mostra os receptores no mapa')
-        self.actionData.triggered.connect(lambda: self.loadData())
+            'Load Data: dado gravado de OBN (DATA/OBN) ou PRM (DATA/PRM) -- checa '
+            'o alinhamento do tempo dos tracos e mostra os receptores no mapa')
+        self.actionData.setMenu(self.dataMenu)
         self.toolbar.addAction(self.actionData)
+        self.toolbar.widgetForAction(self.actionData).setPopupMode(
+            QToolButton.InstantPopup)
 
         # Batimetria / Curvas de nivel (icons from nodesqc)
         self.toolbar.addSeparator()
@@ -2490,8 +2538,9 @@ class MainWindow(QMainWindow):
         if cache is None:
             cache = self._noiseCatCache = {}
         out = []
-        for d in (os.path.join(base, FONTE_DIR), os.path.join(base, MICRO_DIR),
-                  base, data_dir):
+        data_dirs = self._dataDirs(data_dir)
+        for d in [os.path.join(base, FONTE_DIR), os.path.join(base, MICRO_DIR),
+                  base] + data_dirs:
             try:
                 names = os.listdir(d)
             except OSError:
@@ -2506,7 +2555,7 @@ class MainWindow(QMainWindow):
                     continue
                 hit = cache.get(path)
                 if hit is None or hit['mtime'] != mtime:
-                    if d == data_dir:
+                    if d in data_dirs:
                         hit = dict(self._dataFileInfo(path), path=path,
                                    mtime=mtime)
                     else:
@@ -2839,8 +2888,27 @@ class MainWindow(QMainWindow):
         return kind_box, file_box
 
     # ---- Load Data: recorded .cseis of DATA ---------------------------------
-    def _dataDir(self):
-        return os.path.join(self.output_dir or self.input_dir or APP_DIR, DATA_DIR)
+    def _dataDir(self, kind=None):
+        """ <Work Directory>/DATA, or its subfolder of `kind` ('obn' ->
+        DATA/OBN, 'prm' -> DATA/PRM) when it exists. """
+        d = os.path.join(self.output_dir or self.input_dir or APP_DIR, DATA_DIR)
+        sub = os.path.join(d, DATA_KINDS[kind]['sub']) if kind in DATA_KINDS else d
+        return sub if os.path.isdir(sub) else d
+
+    @staticmethod
+    def _dataDirs(data_dir):
+        """ DATA and its subfolders (2 levels: DATA/OBN, DATA/PRM, ...),
+        without the WORK folders. """
+        out = []
+        if not os.path.isdir(data_dir):
+            return out
+        for root, dirs, _ in os.walk(data_dir):
+            dirs[:] = sorted(x for x in dirs if x.upper() not in DATA_SKIP
+                             and not x.startswith('.'))
+            if os.path.relpath(root, data_dir).count(os.sep) >= 1:
+                dirs[:] = []
+            out.append(root)
+        return out
 
     def _nearestReceivers(self, x, y):
         """ Nearest receiver of the loaded OBN/PRM receivers layers to each
@@ -2868,25 +2936,132 @@ class MainWindow(QMainWindow):
                 dist[i], depth[i], out[i] = math.sqrt(d2[j]), rz[j], rid[j]
         return out, dist, depth
 
-    def loadData(self):
-        """ Load Data > Carregar dado: a recorded .cseis (long records, one
-        trace per receiver) chosen in <Work Directory>/DATA. Reads only the
-        headers (the samples stay on disk): checks that the traces start
-        at the same time (ano dia hora min seg, or time_samp1) and adds the
-        layer 'data_line' with the receivers of the file. The file becomes
-        the current one of Plotar ruido (and of the other noise dialogs:
-        Tipo de ruido 'Dados gravados'). """
-        title = 'Load Data'
-        ddir = self._dataDir()
-        last = self.noiseSettings.get('data_file') or ''
+    def _h5Data(self, h5s, title):
+        """ The .cseis of an HDF5 recording (DATA/PRM/<name>.h5 ->
+        DATA/PRM/<name>.cseis + .json), converted now unless it is already
+        there and newer than the .h5. Returns (cseis path, meta of the
+        .json) or (None, None) after a message. Files with a /data array
+        (e.g. OBN): every channel becomes a .cseis (<name>_hidrofone,
+        <name>_geofone_vertical) and the first one is returned.
+        Several files are joined in time: <first>_a_<last>_<n>arq. """
+        h5s = sorted(h5s)
+        nchans = set()
+        for h5 in h5s:
+            try:
+                nchans.add(noise.h5Channels(h5))
+            except Exception as e:
+                QMessageBox.warning(self, title, "Nao foi possivel ler %s:\n%s"
+                                    % (os.path.basename(h5), e))
+                return None, None
+        if len(nchans) > 1:
+            QMessageBox.warning(self, title, "Os arquivos escolhidos tem formatos "
+                                "ou numero de canais diferentes.")
+            return None, None
+        nchan = nchans.pop()
+        base = os.path.splitext(h5s[0])[0]
+        if len(h5s) > 1:
+            base += '_a_%s_%darq' % (
+                os.path.splitext(os.path.basename(h5s[-1]))[0], len(h5s))
+        outs = ([base + '.cseis'] if not nchan else
+                ['%s_%s.cseis' % (base, noise.h5ChannelName(c, nchan))
+                 for c in range(1, nchan + 1)])
+        metas = [self._h5Meta(out, h5s) for out in outs]
+        if None in metas:
+            if not self._h5Convert(h5s, outs, nchan, title):
+                return None, None
+            metas = [self._h5Meta(out, h5s) for out in outs]
+        return outs[0], metas[0]
+
+    @staticmethod
+    def _h5Meta(out, h5s):
+        """ The .json of a .cseis already made from exactly the files h5s and
+        newer than them, else None. """
+        side = os.path.splitext(out)[0] + '.json'
+        meta = None
+        if (os.path.isfile(out) and os.path.isfile(side) and
+                os.path.getmtime(out) >= max(map(os.path.getmtime, h5s))):
+            try:
+                with open(side) as fh:
+                    meta = json.load(fh)
+                source = meta.get('source_h5s') or [meta.get('source_h5', '')]
+                if (sorted(map(os.path.abspath, source)) !=
+                        sorted(map(os.path.abspath, h5s)) or
+                        not meta.get('time_headers')):     # older version
+                    meta = None
+            except (OSError, ValueError):
+                meta = None
+        return meta
+
+    def _h5Convert(self, h5s, outs, nchan, title):
+        """ Makes the .cseis (+ .json) of _h5Data; False after a message. """
+        what = (os.path.basename(h5s[0]) if len(h5s) == 1
+                else '%d arquivos HDF5' % len(h5s))
+        progress = QProgressDialog("Lendo %s (registros de cada receptor)..."
+                                   % what, None, 0, 1, self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+
+        def on_progress(i, n):
+            if i % 20 == 0 or i == n or len(h5s) > 1:
+                progress.setMaximum(n)
+                progress.setValue(i)
+                QApplication.processEvents()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            if nchan:
+                noise.h5ArraysToCseis(h5s, outs, progress=on_progress)
+            else:
+                noise.h5sToCseis(h5s, outs[0], progress=on_progress)
+        except ImportError as e:
+            QMessageBox.warning(self, title, str(e))
+            return False
+        except Exception as e:
+            QMessageBox.warning(self, title, "Nao foi possivel converter %s:\n%s"
+                                % (what, e))
+            return False
+        finally:
+            QApplication.restoreOverrideCursor()
+            progress.close()
+        return True
+
+    def loadData(self, kind='obn'):
+        """ Load Data > Carregar dado OBN / PRM: a recorded file of
+        <Work Directory>/DATA/OBN (.cseis, one long trace per receiver) or
+        DATA/PRM (.h5 with the records of each receiver: joined into a
+        .cseis beside it, once). Reads only the headers of the .cseis (the
+        samples stay on disk): checks that the traces start at the same
+        time (ano dia hora min seg, or time_samp1) and adds the layer
+        with the receivers of the file (one per file), plotted from the
+        right-click menu of LAYER ORDER. The file
+        becomes the current one of Plotar ruido (and of the other noise
+        dialogs: Tipo de ruido 'Dados gravados'). """
+        kind = kind if kind in DATA_KINDS else 'obn'
+        kd = DATA_KINDS[kind]
+        title = 'Load Data %s' % kd['name']
+        ddir = self._dataDir(kind)
+        last = self.noiseSettings.get('data_file_' + kind) or ''
         start = last if os.path.isfile(last) else (
             ddir if os.path.isdir(ddir) else (self.output_dir or self.input_dir))
-        path, _ = QFileDialog.getOpenFileName(
-            self, 'Dado gravado (.cseis da pasta %s)' % DATA_DIR, start,
-            "SeaSeis (*.cseis);;Todos os arquivos (*)",
-            options=QFileDialog.DontUseNativeDialog)
-        if not path:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, 'Dado gravado %s (pasta %s/%s) -- varios .h5: Ctrl ou Shift + clique'
+            % (kd['name'], DATA_DIR, kd['sub']),
+            start, kd['filter'], options=QFileDialog.DontUseNativeDialog)
+        if not paths:
             return
+        h5s = [p for p in paths if p.lower().endswith(('.h5', '.hdf5'))]
+        if len(paths) > 1 and len(h5s) < len(paths):
+            QMessageBox.warning(self, title, "Para juntar varios arquivos escolha "
+                                "so .h5; .cseis, um por vez.")
+            return
+        path = picked = paths[0]
+        h5meta = None
+        if h5s:
+            path, h5meta = self._h5Data(h5s, title)
+            if path is None:
+                return
         try:
             tr, fs, h = noise.readCseis(path, mmap=True)
         except Exception as e:
@@ -2914,7 +3089,9 @@ class MainWindow(QMainWindow):
 
         # the map layer: one point per trace with coordinates
         ok = np.flatnonzero(~(np.isnan(x) | np.isnan(y)))
-        name = os.path.basename(path)
+        name = os.path.basename(picked if len(paths) == 1 else path)
+        # one layer per file: the same file again replaces its layer
+        lkey = 'data_%s_%s' % (kind, os.path.abspath(path))
         if len(ok):
             lay = self._memLayer('Point', [
                 ('id', QVariant.String), ('linha', QVariant.Int),
@@ -2941,20 +3118,24 @@ class MainWindow(QMainWindow):
             ltxt = ('linha %d' % lns[0] if len(lns) == 1
                     else '%d linhas' % len(lns))
             self._addGeneratedLayer(
-                'data_line', 'Dado %s -- %s, %d receptores' % (name, ltxt, len(ok)),
-                lay, path, 'point',
-                style=dict(color=QColor('#0050c8'), size=3.5, shape='square'))
+                lkey, 'Dado %s %s -- %s, %d receptores'
+                % (kd['name'], name, ltxt, len(ok)), lay, path, 'point',
+                style=dict(color=QColor('#0050c8' if kind == 'obn' else '#c85000'),
+                           size=3.5, shape='square'), data=True)
             self.refreshCanvas()
 
         # Plotar ruido (and the other noise dialogs) start on this file
         cfg = self.noiseSettings
-        cfg.update(data_file=path, last_file=path, file_kind='data')
+        cfg.update({'data_file': path, 'last_file': path, 'file_kind': 'data',
+                    'data_file_' + kind: picked})
         self._noiseCatCache = None
 
         # report
         dur = ns / fs
         msg = ["<b>%s</b>: %d tracos, %d amostras a %g Hz (%.0f s = %.2f h)."
                % (name, n, ns, fs, dur, dur / 3600.0)]
+        if h5meta is not None:
+            msg += self._h5Report(h5meta, path, when)
         if al['aligned'] is None:
             msg.append("<font color='#b00000'><b>Tempo nao verificado</b>: %s.</font>"
                        % al['source'])
@@ -2991,26 +3172,93 @@ class MainWindow(QMainWindow):
                            "dist_camada_m; profundidade de la quando o arquivo "
                            "nao tem)." % (nn, len(ok), DATA_NEAR_M))
             msg.append("Camada <b>%s</b> no mapa (Info: id, linha, receptor, traco, "
-                       "inicio, atraso)." % self.dynDefs['data_line']['title'])
+                       "inicio, atraso). Para plotar: botao direito nela, no "
+                       "Layer Order." % self.dynDefs[lkey]['title'])
         box = QMessageBox(self)
         box.setWindowTitle(title)
         box.setIcon(QMessageBox.Information if al['aligned'] else QMessageBox.Warning)
         box.setTextFormat(Qt.RichText)
         box.setText("<br><br>".join(msg))
-        plot_btn = box.addButton("Plotar ruido...", QMessageBox.AcceptRole)
         box.addButton(QMessageBox.Close)
         box.exec_()
-        if box.clickedButton() is plot_btn:
-            self.plotNoise()
 
-    def _loadNoiseData(self, text):
+    @staticmethod
+    def _h5Report(meta, cseis, when):
+        """ Lines of the Load Data report about a PRM HDF5 recording: the
+        .cseis it became, records, first-record alignment, missing time and
+        dead receivers (from the .json of the conversion). """
+        ids = meta.get('ids') or []
+        first = np.asarray(meta.get('first') or [], dtype=float)
+        nrec = np.asarray(meta.get('nrec') or [], dtype=int)
+        gap = np.asarray(meta.get('gap_s') or [], dtype=float)
+        dead = np.asarray(meta.get('dead') or [], dtype=bool)
+        out = ["HDF5 <b>%s</b> (componente %s) juntado em <b>%s</b>: registros de "
+               "%g s por receptor (%s)."
+               % (os.path.basename(meta.get('source_h5', ''))
+                  if len(meta.get('source_h5s') or ()) < 2 else
+                  '%d arquivos' % len(meta['source_h5s']),
+                  meta.get('component', '?'), os.path.basename(cseis),
+                  meta.get('rec_s', 0),
+                  ('%d' % nrec[0]) if len(nrec) and np.ptp(nrec) == 0 else
+                  ('%d a %d' % (nrec.min(), nrec.max()) if len(nrec) else '?'))]
+        diff = meta.get('clock_diff_s')
+        if len(first) and diff:
+            out.append("<font color='#b00000'><b>Dois horarios no arquivo</b>: "
+                       "/metadata esta na hora de %s (usada) e /header/time na de %s (%+g h). "
+                       "Confirme qual e UTC antes de comparar com outros dados."
+                       "</font>" % (when(first.min()), when(first.min() + diff),
+                                    diff / 3600.0))
+        if len(first):
+            late = first - first.min()
+            if late.max() > 0:
+                k = np.flatnonzero(late > 0)
+                out.append("<font color='#b00000'>%d receptor(es) com o 1o registro "
+                           "depois de %s (ate %+.0f s), ex.: %s. No .cseis eles "
+                           "ficam no tempo certo, com zeros antes.</font>"
+                           % (len(k), when(first.min()), late.max(),
+                              ', '.join(ids[i] for i in k[:6] if i < len(ids))))
+        if len(gap) and gap.max() > 0:
+            k = np.flatnonzero(gap > 0)
+            out.append("<font color='#b00000'>%d receptor(es) com registros "
+                       "faltando (ate %.0f s, preenchidos com zeros), ex.: %s."
+                       "</font>" % (len(k), gap.max(),
+                                    ', '.join(ids[i] for i in k[:6] if i < len(ids))))
+        elif len(gap):
+            out.append("Registros continuos em todos os receptores (sem buracos).")
+        if dead.any():
+            k = np.flatnonzero(dead)
+            out.append("<font color='#b00000'>%d receptor(es) mortos (sinal "
+                       "constante): %s%s.</font>"
+                       % (len(k), ', '.join(ids[i] for i in k[:10] if i < len(ids)),
+                          ' ...' if len(k) > 10 else ''))
+        rms = np.asarray(meta.get('rms') or [], dtype=float)
+        live = rms[(rms > 0) & ~dead[:len(rms)]] if len(dead) == len(rms) else rms[rms > 0]
+        if len(live):
+            med = float(np.median(live))
+            for sel, what in ((rms > DATA_RMS_FACTOR * med, 'mais FORTES'),
+                              ((rms > 0) & (rms < med / DATA_RMS_FACTOR), 'mais FRACOS')):
+                k = np.flatnonzero(sel)
+                if not len(k):
+                    continue
+                lines = sorted(set(ids[i][:4] for i in k if i < len(ids)))
+                out.append("<font color='#b00000'>%d receptor(es) %d x %s que a "
+                           "mediana (RMS mediano %.3g): %s%s -- linha(s) %s. "
+                           "Ganho/sensor diferente? Normalize antes de "
+                           "correlacionar.</font>"
+                           % (len(k), DATA_RMS_FACTOR, what, med,
+                              ', '.join('%s (%.0fx)' % (ids[i], rms[i] / med)
+                                        for i in k[:8] if i < len(ids)),
+                              ' ...' if len(k) > 8 else '', ', '.join(lines)))
+        return out
+
+    def _loadNoiseData(self, text, mmap=False):
         """ noise.loadNoise + receiver X/Y/depth missing in the file taken
         from the receivers layers (same id: line + node) -- first the one
         the noise was modelled at (meta 'receivers'), then OBN, then PRM. """
         paths = self._noisePaths(text)
         if len(paths) > 1 and any(p.lower().endswith('.npz') for p in paths):
             raise ValueError("so um .npz por vez (varios arquivos: so .cseis)")
-        data = noise.loadNoise(paths)
+        data = noise.loadNoise(paths, mmap)
         x, y, z = self._fillFromReceivers(data['ids'], data['x'], data['y'],
                                           data['z'], data['meta'].get('receivers'))
         bad = np.isnan(x) | np.isnan(y)
@@ -4498,23 +4746,27 @@ class MainWindow(QMainWindow):
             % (program, " ".join(args), path))
         return False
 
-    def plotNoise(self):
-        """ Toolbar/Modelagem de Ruido/Load Data > Plotar ruido: the traces
+    def plotNoise(self, data_file=None):
+        """ Toolbar/Modelagem de Ruido > Plotar ruido: the traces
         of one receiver line (or all) of the noise/data file(s) -> .cseis in
         NOISE/PLOT -> SeaView, optionally band-pass filtered. No
-        correlation here: that is the VSG (interferometria). """
-        title = 'Plotar ruido'
+        correlation here: that is the VSG (interferometria).
+        data_file: LAYER ORDER > Plotar dado -- that file, nothing to choose. """
+        title = 'Plotar dado' if data_file else 'Plotar ruido'
         cfg = self.noiseSettings
         dlg = QDialog(self)
         dlg.setWindowTitle(title)
         form = QFormLayout(dlg)
-        file_edit = QLineEdit(cfg.get('last_file') or '')
+        file_edit = QLineEdit(data_file or cfg.get('last_file') or '')
         browse = QPushButton("...")
-        row = QHBoxLayout()
-        row.addWidget(file_edit, 1)
-        row.addWidget(browse)
-        self._noiseFileChooser(form, file_edit)
-        form.addRow("Arquivo(s) escolhido(s):", row)
+        if data_file:
+            form.addRow("Dado:", QLabel(os.path.basename(data_file)))
+        else:
+            row = QHBoxLayout()
+            row.addWidget(file_edit, 1)
+            row.addWidget(browse)
+            self._noiseFileChooser(form, file_edit)
+            form.addRow("Arquivo(s) escolhido(s):", row)
         line_box = QComboBox()
         form.addRow("Linha:", line_box)
         info = QLabel("")
@@ -4536,7 +4788,14 @@ class MainWindow(QMainWindow):
         band.addWidget(QLabel("a"))
         band.addWidget(fmax)
         form.addRow("Filtro passa-banda:", band)
-        form.addRow("", QLabel("Os dois em zero = tracos como estao no arquivo."))
+        form.addRow("", QLabel("Os dois em zero = sem filtro."))
+        detrend = QCheckBox("Remover media e tendencia linear de cada traco (DC)")
+        detrend.setChecked(bool(cfg.get('plot_detrend', True)))
+        detrend.setToolTip("Hidrofones com nivel DC (ex.: PRM .h5, media ~-4.8 e "
+                           "desvio ~0.8) aparecem como faixas cheias no SeaView "
+                           "sem isto. Desligado e sem filtro = tracos exatamente "
+                           "como estao no arquivo.")
+        form.addRow("", detrend)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Close, dlg)
         buttons.button(QDialogButtonBox.Ok).setText("Plotar")
@@ -4560,7 +4819,7 @@ class MainWindow(QMainWindow):
                              "DATA ou .npz antigo).")
                 return False
             try:
-                data = self._loadNoiseData(path)
+                data = self._loadNoiseData(path, mmap=True)
             except Exception as e:
                 info.setText("Nao foi possivel ler o arquivo: %s" % e)
                 return False
@@ -4617,12 +4876,14 @@ class MainWindow(QMainWindow):
                     return
             ln = line_box.currentData()
             cfg.update(last_file=state['path'], plot_line=ln,
-                       plot_fmin=fmin.value() or None, plot_fmax=fmax.value() or None)
+                       plot_fmin=fmin.value() or None, plot_fmax=fmax.value() or None,
+                       plot_detrend=detrend.isChecked())
             self._saveParams()
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
                 out = self._noiseTracesCseis(state['data'], state['path'], ln,
-                                             (lo, hi) if (lo or hi) else None)
+                                             (lo, hi) if (lo or hi) else None,
+                                             detrend.isChecked())
             except Exception as e:
                 QApplication.restoreOverrideCursor()
                 QMessageBox.warning(dlg, title, "Falha:\n%s" % e)
@@ -5220,7 +5481,7 @@ class MainWindow(QMainWindow):
         base = os.path.splitext(os.path.basename(paths[0]))[0]
         return base if len(paths) == 1 else base + '_e_outros'
 
-    def _noiseTracesCseis(self, data, path, line=None, band=None):
+    def _noiseTracesCseis(self, data, path, line=None, band=None, detrend=False):
         """Traces of one line (None = all, sorted by line/OBN) -> .cseis for
         SeaView: ffid/linenum = line, rcv = OBN, chan = 1 (one component:
         SeaView's Interferometria pairs traces by chan), rec_x/rec_y/rec_wdep
@@ -5230,10 +5491,12 @@ class MainWindow(QMainWindow):
         sel = np.arange(len(lines)) if line is None else np.flatnonzero(lines == line)
         sel = sel[np.lexsort((obns[sel], lines[sel]))]
         src = data['meta'].get('source')
+        t0 = data['meta'].get('t0') if data['meta'].get('source_h5') else None
+        start = {} if t0 is None else noise.timeHeads(t0)
         x, y, z = data['x'], data['y'], data['z']
         heads = []
         for i in sel:
-            h = dict(ffid=lines[i], linenum=lines[i], chan=1, rcv=obns[i],
+            h = dict(start, ffid=lines[i], linenum=lines[i], chan=1, rcv=obns[i],
                      obn_id=noise._idNumber(data['ids'][i]), rec_x=x[i], rec_y=y[i],
                      rec_wdep=z[i], rec_elev=-z[i])
             if src:
@@ -5243,10 +5506,13 @@ class MainWindow(QMainWindow):
         out = os.path.join(self._plotDir(), '%s_%s.cseis' % (
             self._plotBase(path), 'todas' if line is None else 'L%04d' % line))
         tr = data['traces'][sel]
+        if detrend:                         # mean + linear trend of each trace
+            tr = noise.detrend(tr)
         if band:                                        # (fmin, fmax): filter
             tr = np.vstack([noise._bandpass(t, data['fs'], band[0], band[1])
                             for t in tr]).astype(np.float32)
-        noise.writeCseis(out, tr, data['fs'], heads)
+        noise.writeCseis(out, tr, data['fs'], heads, noise.CSEIS_HEADERS +
+                         (noise.TIME_HEADERS if start else []))
         return out
 
     def _addGeneratedLayer(self, key, title, layer, path, geom, prev=None,
@@ -5463,6 +5729,11 @@ class MainWindow(QMainWindow):
         key = item.data(Qt.UserRole) if item is not None else None
         menu = QMenu(self)
         if key:
+            if self.dynDefs.get(key, {}).get('data'):
+                path = self.dynDefs[key]['file']
+                menu.addAction('Plotar dado (SeaView)...').triggered.connect(
+                    lambda _=False: self.plotNoise(path))
+                menu.addSeparator()
             if not self.dynDefs.get(key, {}).get('bathy'):
                 menu.addAction('Layer Preferences (simbolo, cor, tamanho, opacidade)...'
                            ).triggered.connect(lambda _=False: self.editLayerStyle(key))
