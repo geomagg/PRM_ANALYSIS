@@ -1,4 +1,6 @@
-# PRM analysis 1.0
+# SEISPAS 1.0
+
+(Antes chamado *PRM analysis*.)
 
 Visualizador de mapa em **PyQt5 + PyQGIS**, derivado do app "OBN Design"
 (mapMenu.py original) e do nodesqc: **PRM receivers** e **OBN receivers**

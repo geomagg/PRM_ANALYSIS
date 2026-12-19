@@ -38,7 +38,7 @@ from qgis.core import (QgsProject, QgsVectorLayer,
                        QgsMarkerLineSymbolLayer, QgsSimpleMarkerSymbolLayer,
                        Qgis)
 
-from map_tool import MeasureTool, infoTool
+from map_tool import MeasureTool, infoTool, RectSelectTool
 from map_panels import MovablePanel, DraggableLegend, clamp_to_parent
 import snapshots
 import seafloor
@@ -47,7 +47,7 @@ import vsg_plot
 import icons  # noqa: F401 -- registers the ":/icons/..." Qt resources
 
 # ---------------------------------------------------------------------------
-# PRM analysis -- map viewer derived from the OBN Design app.
+# SEISPAS -- map viewer derived from the OBN Design app.
 #
 # Two kinds of layers:
 #   - fixed ascii layers (LAYER_DEFS): PRM receivers and OBN
@@ -60,7 +60,7 @@ import icons  # noqa: F401 -- registers the ":/icons/..." Qt resources
 # To add a new ascii point layer, add one entry there -- nothing else.
 # ---------------------------------------------------------------------------
 
-APP_NAME = "PRM analysis"
+APP_NAME = "SEISPAS"
 APP_VERSION = "1.0"
 APP_PROJECT = "Template"
 
@@ -239,8 +239,8 @@ NOISE_BEAM_PALETTE = 'Espectral (arco-iris)'
 NOISE_BEAM_DB_FLOOR = -20.0      # raster: dB relative to the peak
 
 HELP_HTML = """
-<h2>PRM analysis 1.0 -- Manual rapido</h2>
-<p>Visualizador de mapa derivado do app OBN Design: <b>PRM receivers</b> e
+<h2>SEISPAS 1.0 -- Manual rapido</h2>
+<p><b>SEISPAS</b> (antes <i>PRM analysis</i>): visualizador de mapa derivado do app OBN Design: <b>PRM receivers</b> e
 <b>OBN receivers</b> (ascii) e quantas camadas GPKG forem necessarias.</p>
 <p><b>Load layers > Input GPKG layers...</b> (Ctrl+S) -- carrega quantas camadas
 quiser (GeoPackage, shapefile ou qualquer formato que o OGR leia; pontos,
@@ -344,6 +344,16 @@ nome do arquivo (<code>L&lt;linha&gt;</code>) e o node de <code>rcv</code>.</li>
 <p><b>Para plotar o dado</b>: no <b>Layer Order</b>, botao direito na camada
 dele &gt; <b>Plotar dado (SeaView)...</b>. Cada arquivo carregado fica na sua
 propria camada.</p>
+<p><b>Plotar so alguns nodes</b>: botao direito na camada &gt; <b>Selecionar
+nodes no mapa para plotar...</b> (ou o botao <b>Selecionar no mapa</b> do
+dialogo Plotar dado). No mapa: <b>arrastar</b> um retangulo troca a selecao,
+<b>Ctrl+arrastar</b> soma, <b>Shift+arrastar</b> tira e um <b>clique</b> num
+node liga/desliga. Os nodes escolhidos ficam em verde (camada <i>Nodes
+selecionados para plotar</i>) e o dialogo passa para <b>Nodes selecionados
+no mapa</b>: <b>Plotar</b> grava so esses tracos (ordenados por linha e node)
+para o SeaView. A selecao fica guardada enquanto o programa esta aberto:
+botao direito na camada &gt; <b>Plotar nodes selecionados</b> ou <b>Limpar
+selecao de nodes</b>.</p>
 <p>O arquivo passa a ser tambem o atual de <b>Plotar ruido</b> e dos outros dialogos de
 ruido (direcao, beamforming, VSG): em <b>Tipo de ruido</b> escolha <b>Dados
 gravados (DATA)</b>. Esses dialogos leem as amostras inteiras na memoria --
@@ -371,6 +381,8 @@ posicoes possiveis da fonte (mais resolucao, separa fontes; cuidado com
 aliasing e tempo de calculo);</li>
 <li><b>Plotar ruido</b> (icone na barra) -- os tracos no SeaView; a
 correlacao entre receptores e feita no <b>VSG</b>.</li>
+<li><b>SV</b> (icone na barra) -- abre o SeaView vazio (por exemplo para o
+menu Tomografia); usa o caminho de Preferences &gt; Caminho do seaview.sh.</li>
 </ol>
 <p>Ruido ambiente do swell (microssismo, sem fonte pontual):
 <b>Modelagem de Ruido &gt; Gerar microssismo</b> (ver abaixo).</p>
@@ -1304,6 +1316,13 @@ class MainWindow(QMainWindow):
         self.tool_vsgpick = QgsMapToolEmitPoint(self.map_canvas)
         self.tool_vsgpick.setCursor(Qt.CrossCursor)
         self.tool_vsgpick.canvasClicked.connect(self._vsgPicked)
+        # LAYER ORDER > Selecionar nodes: nodes of a data layer to plot
+        self.tool_datasel = RectSelectTool(self.map_canvas)
+        self.tool_datasel.setCursor(Qt.CrossCursor)
+        self.tool_datasel.area_selected.connect(self._dataSelArea)
+        self._dataSel = {}              # data layer key -> set of node ids
+        self._dataSelKey = None
+        self._dataSelListeners = []     # open Plotar dado dialogs
         self._vsgIndex = None
         self._vsgWin = None
 
@@ -1406,6 +1425,13 @@ class MainWindow(QMainWindow):
             'referencia (fonte virtual); opcional a imagem de dispersao D(f, c)')
         self.actionPlotVSG.triggered.connect(lambda: self.plotVSG())
         self.toolbar.addAction(self.actionPlotVSG)
+        self.actionSeaView = QAction(self._letterIcon('SV', '#b45000'),
+                                     'Abrir o SeaView', self)
+        self.actionSeaView.setStatusTip(
+            'Abrir o SeaView (OpenSeaSeis) vazio, em janela separada -- '
+            'caminho em Preferences > Caminho do seaview.sh...')
+        self.actionSeaView.triggered.connect(lambda: self.launchSeaView())
+        self.toolbar.addAction(self.actionSeaView)
 
         # Snapshot shortcuts (same as nodesqc): save the map as shown to
         # <Work Directory>/SNAPSHOTS, and browse/compare/rename/delete them
@@ -4723,6 +4749,28 @@ class MainWindow(QMainWindow):
         self._saveParams()
         return path
 
+    def launchSeaView(self):
+        """Toolbar 'SV': start SeaView with no file, as a separate process."""
+        exe = self._seaviewExecutable()
+        if not exe:
+            return False
+        if os.access(exe, os.X_OK):
+            program, args = exe, []
+        else:
+            program, args = '/bin/bash', [exe]
+        wd = self.output_dir if getattr(self, 'output_dir', None) and \
+            os.path.isdir(self.output_dir) else os.path.expanduser('~')
+        ok = QProcess.startDetached(program, args, wd)
+        if isinstance(ok, tuple):
+            ok = ok[0]
+        if ok:
+            self.statusbar.showMessage("SeaView aberto (%s)" % exe, 10000)
+            return True
+        QMessageBox.warning(self, 'SeaView',
+            "Nao foi possivel iniciar o SeaView:\n%s\n\nConfira o caminho em "
+            "Preferences > Caminho do seaview.sh..." % program)
+        return False
+
     def _openSeaView(self, path):
         """Open a .cseis in SeaView as a separate process (app stays free)."""
         exe = self._seaviewExecutable()
@@ -4746,14 +4794,23 @@ class MainWindow(QMainWindow):
             % (program, " ".join(args), path))
         return False
 
-    def plotNoise(self, data_file=None):
+    def plotNoise(self, data_file=None, sel_key=None, start_select=False,
+                  use_sel=False):
         """ Toolbar/Modelagem de Ruido > Plotar ruido: the traces
         of one receiver line (or all) of the noise/data file(s) -> .cseis in
         NOISE/PLOT -> SeaView, optionally band-pass filtered. No
         correlation here: that is the VSG (interferometria).
-        data_file: LAYER ORDER > Plotar dado -- that file, nothing to choose. """
+        data_file: LAYER ORDER > Plotar dado -- that file, nothing to choose;
+        its map layer (sel_key, found from the file when None) also offers
+        the nodes selected on the map (start_select: the selection tool
+        starts at once; use_sel: the selection is the initial choice). """
         title = 'Plotar dado' if data_file else 'Plotar ruido'
         cfg = self.noiseSettings
+        if data_file and sel_key is None:
+            sel_key = next((k for k, d in self.dynDefs.items()
+                            if d.get('data') and d.get('file') == data_file), None)
+        if not data_file:
+            sel_key = None
         dlg = QDialog(self)
         dlg.setWindowTitle(title)
         form = QFormLayout(dlg)
@@ -4768,10 +4825,25 @@ class MainWindow(QMainWindow):
             self._noiseFileChooser(form, file_edit)
             form.addRow("Arquivo(s) escolhido(s):", row)
         line_box = QComboBox()
-        form.addRow("Linha:", line_box)
+        sel_btn = QPushButton("Selecionar no mapa")
+        sel_btn.setToolTip("Escolher os nodes no mapa: arrastar = retangulo "
+                           "(troca a selecao), Ctrl+arrastar soma, Shift+arrastar "
+                           "tira, clique num node liga/desliga")
+        if sel_key:
+            lrow = QHBoxLayout()
+            lrow.addWidget(line_box, 1)
+            lrow.addWidget(sel_btn)
+            form.addRow("Linha / nodes:", lrow)
+            sel_btn.clicked.connect(lambda: self.startDataSelect(sel_key))
+        else:
+            form.addRow("Linha:", line_box)
         info = QLabel("")
         info.setWordWrap(True)
         form.addRow("", info)
+
+        def sel_text():
+            return "Nodes selecionados no mapa (%d)" % len(
+                self._dataSel.get(sel_key) or ())
 
         def spin(val, hi):
             sb = QDoubleSpinBox()
@@ -4828,13 +4900,18 @@ class MainWindow(QMainWindow):
                          rec='PRM' if data['meta'].get('receivers') == 'prm_receivers'
                          else 'OBN')
             line_box.blockSignals(True)
+            if sel_key:
+                line_box.addItem(sel_text(), 'sel')
             line_box.addItem("Todas (um arquivo, ordenado por linha)", None)
             for ln in sorted(set(lines.tolist())):
                 line_box.addItem("Linha %d (%d %ss)" % (ln, int((lines == ln).sum()),
                                                         state['rec']), ln)
             want = cfg.get('plot_line')
+            if sel_key and (use_sel or start_select):
+                want = 'sel'
             i = line_box.findData(want) if want is not None else -1
-            line_box.setCurrentIndex(i if i >= 0 else min(1, line_box.count() - 1))
+            first = 2 if sel_key else 1
+            line_box.setCurrentIndex(i if i >= 0 else min(first, line_box.count() - 1))
             line_box.blockSignals(False)
             show_line()
             n, nt = data['traces'].shape
@@ -4848,8 +4925,24 @@ class MainWindow(QMainWindow):
 
         def show_line(*_):
             if state['data'] is not None:
-                self._showNoiseLine(state['data'], line_box.currentData(),
+                ln = line_box.currentData()
+                self._showNoiseLine(state['data'], None if ln == 'sel' else ln,
                                     state['path'], state['rec'])
+
+        def sel_changed(key):
+            # the selection on the map changed: count, and choose it
+            if key != sel_key:
+                return
+            try:
+                i = line_box.findData('sel')
+                if i < 0:
+                    return
+                line_box.setItemText(i, sel_text())
+                if self._dataSel.get(sel_key) and line_box.currentIndex() != i:
+                    line_box.setCurrentIndex(i)
+            except RuntimeError:            # dialog already deleted
+                if sel_changed in self._dataSelListeners:
+                    self._dataSelListeners.remove(sel_changed)
 
         def pick():
             if self._pickNoiseFiles(dlg, file_edit):
@@ -4875,7 +4968,19 @@ class MainWindow(QMainWindow):
                         % (lo, hi, nyq, fs))
                     return
             ln = line_box.currentData()
-            cfg.update(last_file=state['path'], plot_line=ln,
+            only = None
+            if ln == 'sel':
+                only = set(self._dataSel.get(sel_key) or ())
+                if not only:
+                    QMessageBox.warning(dlg, title,
+                        "Nenhum node selecionado: clique em <b>Selecionar no "
+                        "mapa</b> e arraste um retangulo sobre os nodes (ou "
+                        "clique neles).")
+                    return
+                ln = None
+            else:
+                cfg['plot_line'] = ln
+            cfg.update(last_file=state['path'],
                        plot_fmin=fmin.value() or None, plot_fmax=fmax.value() or None,
                        plot_detrend=detrend.isChecked())
             self._saveParams()
@@ -4883,7 +4988,7 @@ class MainWindow(QMainWindow):
             try:
                 out = self._noiseTracesCseis(state['data'], state['path'], ln,
                                              (lo, hi) if (lo or hi) else None,
-                                             detrend.isChecked())
+                                             detrend.isChecked(), only=only)
             except Exception as e:
                 QApplication.restoreOverrideCursor()
                 QMessageBox.warning(dlg, title, "Falha:\n%s" % e)
@@ -4902,8 +5007,111 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass
         self._plotNoiseDlg = dlg
+        if sel_key:
+            self._dataSelListeners.append(sel_changed)
+
+            def closed(*_):
+                if sel_changed in self._dataSelListeners:
+                    self._dataSelListeners.remove(sel_changed)
+                self.stopDataSelect()
+            dlg.finished.connect(closed)
+            if start_select:
+                self.startDataSelect(sel_key)
         dlg.show()
         return dlg
+
+    # -------------------------------------- Plotar dado: nodes on the map
+    def startDataSelect(self, key):
+        """ Selection tool on the map for the nodes of the data layer
+        `key` (LAYER ORDER > Selecionar nodes / Plotar dado > Selecionar no
+        mapa): drag = rectangle (replaces), Ctrl+drag adds, Shift+drag
+        removes, click on a node toggles it. Stays on until another map
+        tool is chosen or the Plotar dado dialog closes. """
+        if key not in self.layers:
+            QMessageBox.warning(self, 'Selecionar nodes',
+                                "A camada do dado nao esta carregada.")
+            return
+        self._dataSelKey = key
+        if self.map_canvas.mapTool() is not self.tool_datasel:
+            self._prevMapTool = self.map_canvas.mapTool()
+        self.map_canvas.setMapTool(self.tool_datasel)
+        self.statusbar.showMessage(
+            "Selecionar nodes: arraste um retangulo (troca a selecao), "
+            "Ctrl+arrastar soma, Shift+arrastar tira, clique num node liga/"
+            "desliga. Depois: Plotar.", 30000)
+
+    def stopDataSelect(self):
+        if self.map_canvas.mapTool() is self.tool_datasel:
+            self.map_canvas.setMapTool(self._prevMapTool or self.tool_pan_tool)
+
+    def _dataSelArea(self, rect, ctrl):
+        """ RectSelectTool released: the nodes of the data layer inside
+        `rect` (a click = the node nearest to it, toggled). """
+        key = self._dataSelKey
+        lay = self.layers.get(key)
+        if lay is None:
+            self.stopDataSelect()
+            return
+        cur = set(self._dataSel.get(key) or ())
+        tol = 10 * self.map_canvas.mapUnitsPerPixel()
+        if rect.width() <= tol and rect.height() <= tol:      # a click
+            c = rect.center()
+            best, bd = None, None
+            for f in lay.getFeatures():
+                p = f.geometry().asPoint()
+                d = math.hypot(p.x() - c.x(), p.y() - c.y())
+                if d <= tol and (bd is None or d < bd):
+                    best, bd = f, d
+            if best is None:
+                self.statusbar.showMessage("Nenhum node perto do clique", 5000)
+                return
+            cur ^= {str(best['id'])}
+        else:
+            ids = {str(f['id']) for f in lay.getFeatures()
+                   if rect.contains(f.geometry().asPoint())}
+            if QApplication.keyboardModifiers() & Qt.ShiftModifier:
+                cur -= ids
+            elif ctrl:
+                cur |= ids
+            else:
+                cur = ids
+        self._setDataSel(key, cur)
+
+    def _setDataSel(self, key, ids):
+        """ The nodes (ids) of data layer `key` chosen to plot: kept,
+        drawn (layer 'data_sel') and passed to the open Plotar dado. """
+        self._dataSel[key] = set(ids)
+        self._showDataSel(key)
+        for cb in list(self._dataSelListeners):
+            cb(key)
+        self.statusbar.showMessage(
+            "%d node(s) selecionado(s) para plotar" % len(ids), 8000)
+
+    def _showDataSel(self, key):
+        ids = self._dataSel.get(key) or set()
+        src = self.layers.get(key)
+        if src is None or not ids:
+            if 'data_sel' in self.layers:
+                self._unloadLayer('data_sel')
+            self.refreshCanvas()
+            return
+        lay = self._memLayer('Point', [('id', QVariant.String),
+                                       ('linha', QVariant.Int),
+                                       ('receptor', QVariant.Int)])
+        feats = []
+        for f in src.getFeatures():
+            if str(f['id']) in ids:
+                g = QgsFeature(lay.fields())
+                g.setGeometry(f.geometry())
+                g.setAttributes([str(f['id']), f['linha'], f['receptor']])
+                feats.append(g)
+        lay.dataProvider().addFeatures(feats)
+        lay.updateExtents()
+        self._addGeneratedLayer(
+            'data_sel', 'Nodes selecionados para plotar -- %d' % len(feats),
+            lay, self.dynDefs.get(key, {}).get('file', ''), 'point',
+            style=dict(color=QColor('#00c853'), size=5.0, shape='circle'))
+        self.refreshCanvas()
 
     def computeVSG(self):
         """ Toolbar VSG / Modelagem de Ruido > VSGs por interferometria:
@@ -5481,14 +5689,22 @@ class MainWindow(QMainWindow):
         base = os.path.splitext(os.path.basename(paths[0]))[0]
         return base if len(paths) == 1 else base + '_e_outros'
 
-    def _noiseTracesCseis(self, data, path, line=None, band=None, detrend=False):
+    def _noiseTracesCseis(self, data, path, line=None, band=None, detrend=False,
+                          only=None):
         """Traces of one line (None = all, sorted by line/OBN) -> .cseis for
         SeaView: ffid/linenum = line, rcv = OBN, chan = 1 (one component:
         SeaView's Interferometria pairs traces by chan), rec_x/rec_y/rec_wdep
         = OBN, sou_x/sou_y/sou_z = modelled source (depth), offset =
-        horizontal source-OBN distance."""
+        horizontal source-OBN distance. only: set of node ids (the nodes
+        selected on the map) instead of the line."""
         lines, obns = noise.lineObn(data['ids'])
-        sel = np.arange(len(lines)) if line is None else np.flatnonzero(lines == line)
+        if only is not None:
+            sel = np.flatnonzero([str(s) in only for s in data['ids']])
+            if not len(sel):
+                raise ValueError("nenhum dos nodes selecionados esta no arquivo")
+        else:
+            sel = (np.arange(len(lines)) if line is None
+                   else np.flatnonzero(lines == line))
         sel = sel[np.lexsort((obns[sel], lines[sel]))]
         src = data['meta'].get('source')
         t0 = data['meta'].get('t0') if data['meta'].get('source_h5') else None
@@ -5504,7 +5720,8 @@ class MainWindow(QMainWindow):
                          offset=math.hypot(x[i] - src[0], y[i] - src[1]))
             heads.append(h)
         out = os.path.join(self._plotDir(), '%s_%s.cseis' % (
-            self._plotBase(path), 'todas' if line is None else 'L%04d' % line))
+            self._plotBase(path), 'sel%d' % len(sel) if only is not None
+            else 'todas' if line is None else 'L%04d' % line))
         tr = data['traces'][sel]
         if detrend:                         # mean + linear trend of each trace
             tr = noise.detrend(tr)
@@ -5733,6 +5950,18 @@ class MainWindow(QMainWindow):
                 path = self.dynDefs[key]['file']
                 menu.addAction('Plotar dado (SeaView)...').triggered.connect(
                     lambda _=False: self.plotNoise(path))
+                menu.addAction('Selecionar nodes no mapa para plotar...'
+                               ).triggered.connect(
+                    lambda _=False: self.plotNoise(path, sel_key=key,
+                                                   start_select=True))
+                nsel = len(self._dataSel.get(key) or ())
+                if nsel:
+                    menu.addAction('Plotar nodes selecionados (%d)...' % nsel
+                                   ).triggered.connect(
+                        lambda _=False: self.plotNoise(path, sel_key=key,
+                                                       use_sel=True))
+                    menu.addAction('Limpar selecao de nodes').triggered.connect(
+                        lambda _=False: self._setDataSel(key, set()))
                 menu.addSeparator()
             if not self.dynDefs.get(key, {}).get('bathy'):
                 menu.addAction('Layer Preferences (simbolo, cor, tamanho, opacidade)...'
