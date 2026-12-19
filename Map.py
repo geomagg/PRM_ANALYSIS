@@ -1,5 +1,5 @@
 def Map(app):
-    from prmMenu import MainWindow
+    from seispasMenu import MainWindow
     # set up QGIS
     app.setPrefixPath("/usr", True)
     app.initQgis()

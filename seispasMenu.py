@@ -66,7 +66,7 @@ APP_PROJECT = "Template"
 
 APP_DIR = os.path.dirname(os.path.realpath(__file__))
 
-# Small JSON file, next to prmMenu.py, holding persisted app settings
+# Small JSON file, next to seispasMenu.py, holding persisted app settings
 # (input/output folders, layer colors/sizes, View checkboxes). Safe to
 # delete -- the app falls back to the defaults below.
 PARAMS_FILENAME = "template_params.json"
@@ -6400,7 +6400,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Settings / project files.
     # The same dict (_buildParamsDict) is written to the app's own
-    # params file (next to prmMenu.py, restored at every start) and to
+    # params file (next to seispasMenu.py, restored at every start) and to
     # the project .json files of File > Save Project (As) / Open Project.
     # Keys: input_dir, output_dir, project_crs, canvas_color,
     # view_statusbar and, per layer, <key>_color / <key>_size /

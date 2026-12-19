@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['prm'],
+    ['seispas'],
     pathex=[],
     binaries=[],
     datas=[],
@@ -21,7 +21,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [('v', None, 'OPTION')],
-    name='prm',
+    name='seispas',
     debug=True,
     bootloader_ignore_signals=False,
     strip=False,

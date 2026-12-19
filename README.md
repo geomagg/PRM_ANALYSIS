@@ -11,9 +11,9 @@ snapshots e projetos.
 
 | Arquivo | Descricao |
 |---|---|
-| `prm` | Script de entrada (`#!/usr/bin/python3`) -- inicializa o QGIS e chama `Map.py` |
+| `seispas` | Script de entrada (`#!/usr/bin/python3`) -- inicializa o QGIS e chama `Map.py` |
 | `Map.py` | Cria a `QgsApplication`, instancia `MainWindow` e roda o loop do Qt |
-| `prmMenu.py` | Janela principal -- canvas do mapa, menus, toolbar, carregamento das camadas |
+| `seispasMenu.py` | Janela principal -- canvas do mapa, menus, toolbar, carregamento das camadas |
 | `snapshots.py` | Snapshots do mapa (PNG em `SNAPSHOTS/`) e o visualizador: ver, reordenar, comparar, renomear, apagar |
 | `seafloor.py` | Calculo da batimetria (portado do Fundo do Mar do nodesqc): interpolacao IDW, curvas de nivel por marching squares, gravacao do raster, paletas e escalas de cores |
 | `noise.py` | Modelagem de ruido (fonte na lamina d'agua gravada nos OBN receivers ou PRM receivers: broca, navio, banda larga, tonal); microssismo (swell + mar local; modos acusticos guiados, Scholte direta com acoplamento e^-gamma*h, Scholte por conversao e reverberacao vertical opcionais; padroes calibrados em Mero; `NOISE/MICROSSISMO/*.cseis`); direcao do ruido pela assimetria da correlacao cruzada entre pares de OBNs; tracos salvos em `NOISE/FONTE/*.cseis` (formato SeaSeis, + `.json` com os parametros) na Work Directory; beamforming focado (mapa de potencia em dB, `NOISE/BeamForming/beamforming_*.gpkg`, com aviso de aliasing e tempo estimado); leitura/gravacao de `.cseis`, correlacao de um OBN com os outros e plots no SeaView (`NOISE/PLOT`) |
@@ -26,14 +26,14 @@ snapshots e projetos.
 | `*.png` | Icones-fonte usados no `icons.qrc` (guardados para o caso de precisar recompilar `icons.py`) |
 | `nodes.txt` | Exemplo no formato `ID X Y PROFUNDIDADE` (OBN receivers) |
 | `obstacles.txt` | Exemplo antigo (`x y name`), nao usado mais pelo menu |
-| `prm.spec` | Spec do PyInstaller, para empacotar como executavel standalone |
+| `seispas.spec` | Spec do PyInstaller, para empacotar como executavel standalone |
 
 ## Como rodar
 
 Requer PyQt5 e PyQGIS instalados (mesmo ambiente do app OBN Design original).
 
 ```bash
-./prm      # ou simplesmente `prm`, com o alias do ~/.bashrc
+./seispas  # ou simplesmente `seispas`, com o alias do ~/.bashrc
 # ou
 python3 -c "from qgis.core import QgsApplication; from Map import Map; app = QgsApplication([], True); Map(app); app.exitQgis()"
 ```
@@ -130,7 +130,7 @@ Dois botoes no fim da barra de ferramentas:
 
 ## Persistencia
 
-Um pequeno arquivo `template_params.json` (criado ao lado de `prmMenu.py`
+Um pequeno arquivo `template_params.json` (criado ao lado de `seispasMenu.py`
 na primeira vez que algo e alterado) guarda a Work Directory, o CRS, os
 estilos das camadas, a ordem do Layer Order e a posicao/visibilidade das
 caixas -- para que a janela reabra do jeito que foi deixada. Cada camada e
@@ -157,7 +157,7 @@ tambem ficam no File.
 ## Como estender
 
 As camadas sao definidas por dados: cada entrada do dicionario `LAYER_DEFS`
-em `prmMenu.py` ganha automaticamente seus itens em **Load layers > New ascii
+em `seispasMenu.py` ganha automaticamente seus itens em **Load layers > New ascii
 layers** (campo `formats`), **View** e
 **Preferences** (cor/tamanho), alem da
 persistencia em `template_params.json`. Para adicionar uma nova camada de
